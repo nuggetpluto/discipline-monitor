@@ -21,6 +21,7 @@ from modules.pipeline import ClassroomModel, FaceMatcher, KINDS, report, run
 CLOUD = globals().get("PUBLIC_APP", False)
 if CLOUD:
     from cloud import inputs
+    from modules import browser_camera
 
 ROOT = Path(__file__).resolve().parent
 MODELS = Path(os.environ.get("DISCIPLINE_MODELS") or ROOT / "models").expanduser().resolve()
@@ -84,7 +85,7 @@ def camera_assets(faces):
                  "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff")
         # MediaPipe загружает системные библиотеки при создании детектора.
         # Проверяем до WebRTC, не сохраняя экземпляр между сеансами.
-        with closing(EyeDetector(folder / "face_landmarker.task")) as probe:
+        with closing(EyeDetector(folder / "face_landmarker.task", .75)) as probe:
             probe.read(np.zeros((240, 320, 3), dtype=np.uint8))
     return directory
 
@@ -259,7 +260,7 @@ examples = list(archives) + ([SAMPLE] if CONTROL and CONTROL.is_file() else []) 
 with st.sidebar:
     st.header("Источник видео")
     sources = ["Примеры" if len(examples) > 1 else DEMO_NAME, CAMERA, FILE, URL]
-    source_kind = st.radio("Источник", sources, disabled=running, label_visibility="collapsed")
+    source_kind = st.radio("Источник", sources, disabled=running or bool(CLOUD and camera and not camera.closed), label_visibility="collapsed")
     if source_kind == "Примеры":
         source_kind = st.selectbox("Запись", examples, disabled=running, label_visibility="collapsed")
     st.divider()
@@ -383,7 +384,7 @@ with view:
             st.info("Выберите хотя бы один тип события в настройках.")
         else:
             if CLOUD:
-                st.caption("При Start видео без звука передаётся на сервер Streamlit. Снимайте только с согласия участников. Если сеть блокирует камеру, выберите видео из файла.")
+                st.caption("START включает камеру и передачу кадров на сервер Streamlit без звука. Снимайте только с согласия участников. STOP завершает сеанс и создаёт отчёт.")
             else:
                 st.caption("Видео обрабатывается локально, без звука. После Stop откроются фрагменты и отчёт.")
             if register:
@@ -396,22 +397,36 @@ with view:
                     with TemporaryDirectory() as empty:
                         matcher = FaceMatcher(MODELS, empty)
                 return LiveProcessor(prepared, settings, matcher,
-                                     TASK if eye_mode else None, eye_threshold, phone_threshold)
+                                     TASK if eye_mode else None, eye_threshold, phone_threshold,
+                                     face_confidence=.75 if CLOUD else .5)
 
-            context = webrtc_streamer(key="classroom-camera", mode=WebRtcMode.SENDRECV,
-                                      media_stream_constraints={"video": {"width": 960, "height": 540}, "audio": False},
-                                      media_toggle_controls=False, video_processor_factory=factory,
-                                      rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}] if CLOUD else []})
-            proc = context.video_processor
-            if proc is not None:
-                if camera is not proc:
-                    st.session_state.camera = proc
+            if CLOUD:
+                if "transfer" not in st.session_state:
+                    st.session_state.transfer = browser_camera.Transfer()
+                transfer = st.session_state.transfer
+                packet = st.session_state.get(browser_camera.KEY, {}).get("packet")
+                camera = transfer.receive(packet, camera, factory)
+                st.session_state.camera = camera
+                if locked != bool(camera and not camera.closed):
                     st.rerun()
-                if register and st.button("Запомнить лицо", type="primary"):
-                    proc.enroll()
-            elif camera is not None and not camera.closed:
-                camera.finish()
-                st.rerun()
+                transfer.render(camera, register, DEMO)
+                if camera and transfer.test:
+                    st.caption("Проверка передачи на примере с едой. Камера не включалась.")
+            else:
+                context = webrtc_streamer(key="classroom-camera", mode=WebRtcMode.SENDRECV,
+                                          media_stream_constraints={"video": {"width": 960, "height": 540}, "audio": False},
+                                          media_toggle_controls=False, video_processor_factory=factory,
+                                          rtc_configuration={"iceServers": []})
+                proc = context.video_processor
+                if proc is not None:
+                    if camera is not proc:
+                        st.session_state.camera = proc
+                        st.rerun()
+                    if register and st.button("Запомнить лицо", type="primary"):
+                        proc.enroll()
+                elif camera is not None and not camera.closed:
+                    camera.finish()
+                    st.rerun()
     else:
         if source_kind == FILE:
             if CLOUD:
@@ -470,7 +485,7 @@ notice_slot = stats.empty()
 stats_slot = stats.empty()
 
 
-@st.fragment(run_every=.65 if running or (live and camera and not camera.closed) else None)
+@st.fragment(run_every=.65 if running or (not CLOUD and live and camera and not camera.closed) else None)
 def results():
     rows, output, finished = [], None, False
     if live and camera is not None:
