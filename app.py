@@ -14,9 +14,10 @@ import streamlit as st
 from streamlit_webrtc import WebRtcMode, webrtc_streamer
 
 from modules.camera import LiveProcessor
+from modules.enrollment import add_sample, build_matcher
 from modules.observations import CAMERA_PHONE_MIN, EyeDetector
 from modules.review import playback, read_log, safe_file
-from modules.pipeline import ClassroomModel, FaceMatcher, KINDS, report, run
+from modules.pipeline import ClassroomModel, KINDS, report, run
 
 CLOUD = globals().get("PUBLIC_APP", False)
 if CLOUD:
@@ -60,7 +61,7 @@ def get_model(models, public=CLOUD):
     return ClassroomModel(models / "violations_detector.pt", models / "yolo26n-pose.pt")
 
 
-@st.cache_resource(show_spinner="Подготовка моделей перед подключением камеры…")
+@st.cache_resource(show_spinner="Подготовка моделей…")
 def camera_model(models, with_eyes):
     # Не тратим время согласования WebRTC на первый импорт и прогрев моделей.
     if with_eyes:
@@ -70,7 +71,7 @@ def camera_model(models, with_eyes):
     return model
 
 
-@st.cache_resource(show_spinner="Подготовка модели для камеры…")
+@st.cache_resource(show_spinner="Загрузка моделей…")
 def camera_assets(faces):
     # В кэше сервера только общедоступные веса, без данных участников.
     from models.download_faces import download, FILES
@@ -90,22 +91,19 @@ def camera_assets(faces):
     return directory
 
 
-def build_matcher(enabled):
-    return FaceMatcher(MODELS, ENROLLMENT) if enabled and ENROLLMENT else None
-
-
 class RunJob:
-    def __init__(self, source, settings, recognize=False, upload=None):
+    def __init__(self, source, settings, recognize, upload, matcher, sample_revision):
         self.directory = TemporaryDirectory(prefix="discipline-")
         self.output = Path(self.directory.name)
         if upload is not None:
-            stored = self.output / ("input.mp4" if CLOUD else "input" + Path(upload.name).suffix.lower())
+            stored = self.output / ("input" + Path(upload.name).suffix.lower())
             stored.write_bytes(upload.getbuffer())
             source = stored
         self.upload_id = getattr(upload, "file_id", None)
         self.source = source
         self.settings = settings
         self.recognize = recognize
+        self.sample_revision = sample_revision
         self.stop = Event()
         self.lock = Lock()
         self.frame = None
@@ -114,7 +112,7 @@ class RunJob:
         self.error = None
         self.done = False
         self.detector = get_model(MODELS, CLOUD)
-        self.worker = Thread(target=self.process, daemon=True)
+        self.worker = Thread(target=self.process, args=(matcher,), daemon=True)
         self.worker.start()
 
     def accept(self, frame, rows):
@@ -125,13 +123,13 @@ class RunJob:
                 self.last_scene = view
             self.rows = rows
 
-    def process(self):
+    def process(self, matcher):
         try:
             source = self.source
             if CLOUD and source != DEMO:
                 source = inputs.prepare(source, self.output, self.stop)
             rows = run(source, self.detector, self.output, *self.settings,
-                       face_matcher=build_matcher(self.recognize), on_frame=self.accept, stop=self.stop)
+                       face_matcher=matcher, on_frame=self.accept, stop=self.stop)
             report(rows, self.output / "report.docx",
                    source="Демонстрация на фотографии Budget Bento (John Norris, COCO 293044)."
                    if self.source == DEMO else None)
@@ -169,11 +167,15 @@ def download_files(output, ready):
                                 on_click="ignore", width="stretch")
 
 
-def journal(rows, ready):
+def select_clip(key, event_id):
+    st.session_state[key] = event_id
+
+
+def journal(rows, output=None):
     st.subheader("Журнал событий")
     if not rows:
         st.metric("События", 0)
-        st.caption("Обнаружений нужной длительности пока нет." if not ready else "Событий не обнаружено.")
+        st.caption("Обнаружений нужной длительности пока нет." if output is None else "Событий не обнаружено.")
         return
     total, known = st.columns(2)
     total.metric("События", len(rows))
@@ -182,10 +184,27 @@ def journal(rows, ready):
                           "Время, с": f'{r["start"]:.1f}–{r["end"]:.1f}',
                           "Длина, с": round(r["end"] - r["start"], 2),
                           "Участник": r["identity"]} for r in rows])
-    st.dataframe(data, hide_index=True, width="stretch", column_config={
-        "Событие": st.column_config.TextColumn(width=130),
-        "№": st.column_config.NumberColumn(width=34),
-        "Длина, с": st.column_config.NumberColumn(format="%.2f", width=75)})
+    if output is None:
+        st.dataframe(data, hide_index=True, width="stretch")
+    else:
+        # Кнопка в строке и список над плеером управляют одним и тем же выбором.
+        key = f"pick_{output.name}"
+        active = st.session_state.get(key, rows[0]["id"])
+        widths = [1.2, 1.55, 1.5, .95, 1.35]
+        for col, title in zip(st.columns(widths, gap="small"),
+                              ("Клип", "Событие", "Время, с", "Длит., с", "Участник")):
+            col.caption(title)
+        for row in rows:
+            number = row["id"]
+            cols = st.columns(widths, gap="small", vertical_alignment="center")
+            cols[0].button(f"▶ {number}", key=f"play_{output.name}_{number}",
+                           type="primary" if active == number else "secondary",
+                           help=f"Открыть фрагмент № {number}", width="stretch",
+                           on_click=select_clip, args=(key, number))
+            cols[1].write(KINDS[row["kind"]])
+            cols[2].write(f'{row["start"]:.1f}–{row["end"]:.1f}')
+            cols[3].write(f'{row["end"]-row["start"]:.2f}')
+            cols[4].write(row["identity"])
     with st.expander("Статистика по событиям"):
         st.bar_chart(data["Событие"].value_counts().rename("Событий"), horizontal=True,
                      height=100 + 26 * data["Событие"].nunique(), color="#14766a")
@@ -294,7 +313,7 @@ if source_kind in archives:
             if rows:
                 clip_player(rows, archive_path)
         with right:
-            journal(rows, True)
+            journal(rows, archive_path)
             st.caption("Время в журнале указано без буфера. Фрагменты могут включать до трёх секунд после события.")
             note = archive_path / "review.txt"
             if note.is_file():
@@ -315,32 +334,72 @@ if CLOUD and live:
     except Exception:
         logging.getLogger(__name__).exception("Не удалось запустить детектор глаз")
         monitor_tab.warning("Модель глаз недоступна. Камера проверяет позу сна.")
-    FACE_MODELS = True
 
+samples = st.session_state.setdefault("samples", {})
+st.session_state.setdefault("sample_revision", 0)
+face_models = MODELS
 with face_tab:
     st.subheader("Сопоставление лиц")
-    st.write("Для телефона и закрытия глаз можно сверить лицо из эпизода с образцом. Для еды и бутылки имя не назначается.")
-    recognize = False
-    if FACE_READY:
-        recognize = st.checkbox("Сопоставлять лица с локальной базой", disabled=locked)
+    st.write("Сопоставление доступно для телефона, позы сна и закрытия глаз. Для еды и бутылки имя не назначается.")
+    if CLOUD:
+        st.caption("Фото и видео обрабатываются на сервере Streamlit. Используйте материалы с согласия участников. Снимки из событий могут войти в отчёт.")
+    recognize = FACE_READY and st.checkbox("Сопоставлять лица с локальной базой", disabled=locked)
     register = False
-    if live and FACE_MODELS:
-        if CLOUD:
-            st.caption("Кадры обрабатываются на сервере. Снимок лица может войти в отчёт. Используйте только свой образец.")
-        register = st.checkbox("Использовать мой образец на время показа", disabled=locked)
-        if register:
-            st.info("Вернитесь в «Мониторинг». После Start посмотрите в камеру и нажмите «Запомнить лицо».")
-            if CLOUD:
+    use_samples = False
+    if CLOUD or FACE_MODELS:
+        if live:
+            register = st.checkbox("Использовать мой образец на время показа", disabled=locked)
+            if register:
+                st.info("После START нажмите «Запомнить лицо». Образец «Участник-1» действует до STOP.")
+        use_samples = st.checkbox("Использовать базу сеанса", value=bool(samples),
+                                  key="use_samples", disabled=locked)
+        st.caption("Добавьте по одному фото на участника для камеры, файла или ссылки. База доступна только в этом сеансе браузера.")
+        if CLOUD and (register or use_samples):
+            try:
+                face_models = Path(camera_assets(True).name)
+            except Exception:
+                register = use_samples = False
+                st.warning("Не удалось загрузить YuNet и SFace. Сопоставление отключено. Повторите попытку позже.")
+        if use_samples:
+            with st.form("add_sample", clear_on_submit=True):
+                alias = st.text_input("Имя или псевдоним", max_chars=32, disabled=locked)
+                photo = st.file_uploader("Одно лицо на фото · JPG или PNG до 5 МБ",
+                                         type=["jpg", "jpeg", "png"], max_upload_size=5, disabled=locked)
+                submit = st.form_submit_button("Добавить участника", disabled=locked)
+            if submit and not locked:
                 try:
-                    MODELS = Path(camera_assets(True).name)
-                except Exception:
-                    register = False
-                    st.warning("Модели сравнения лиц недоступны. Камера работает без сопоставления.")
-    elif not live:
-        st.caption("Для регистрации своего образца выберите источник «Веб-камера».")
+                    add_sample(samples, alias, photo.getvalue() if photo else None, face_models)
+                except ValueError as error:
+                    st.error(str(error))
+                except cv2.error:
+                    st.error("Не удалось обработать фото. Проверьте снимок и модели лиц.")
+                else:
+                    st.session_state.sample_revision += 1
+                    st.success("Участник добавлен. Образец будет использован при следующем запуске.")
+        if samples:
+            st.write(f"Участников в базе — {len(samples)} из 20")
+            for name in list(samples):
+                label, remove = st.columns([3, 1])
+                label.text(name)
+                if remove.button("Удалить", key=f"remove_{name}", disabled=locked):
+                    del samples[name]
+                    st.session_state.sample_revision += 1
+                    st.rerun()
+            if st.button("Очистить базу сеанса", disabled=locked):
+                samples.clear()
+                st.session_state.sample_revision += 1
+                st.rerun()
+            st.caption("Удаление образца не меняет готовый отчёт. Для удаления результатов нажмите «Очистить журнал».")
     else:
         st.caption("Для сопоставления лиц установите YuNet и SFace из models/README.md.")
-    st.caption("Образец с камеры действует до Stop. Сохранённые фрагменты и отчёт доступны до очистки сеанса.")
+
+references = dict(samples) if use_samples else {}
+sample_revision = st.session_state.sample_revision if references else 0
+directory = ENROLLMENT if recognize else None
+if references:
+    monitor_tab.caption(f"Сопоставление включено · участников в базе сеанса — {len(references)}")
+elif use_samples:
+    monitor_tab.info("База сеанса пуста. Добавьте участника на вкладке «Лица» до запуска.")
 
 with st.sidebar:
     st.subheader("Настройки")
@@ -352,7 +411,7 @@ with st.sidebar:
                             key="camera_types" if eye_mode else "video_types")
     classes = [k for k in types if KINDS[k] in chosen]
     with st.expander("Дополнительные настройки"):
-        buffer = st.slider("Буфер записи, с", 1, 10 if CLOUD else 30, 3, disabled=locked)
+        buffer = st.slider("Буфер записи, с", 1, 30, 3, disabled=locked)
         stride = st.slider("Обрабатывать каждый N-й кадр", 1, 5, 2, disabled=locked, key="step_video") if not live else 1
         eye_threshold, phone_threshold = .8, CAMERA_PHONE_MIN
         if eye_mode:
@@ -392,10 +451,7 @@ with view:
             prepared = camera_model(MODELS, eye_mode)
 
             def factory():
-                matcher = build_matcher(recognize)
-                if register and matcher is None:
-                    with TemporaryDirectory() as empty:
-                        matcher = FaceMatcher(MODELS, empty)
+                matcher = build_matcher(face_models, directory, references, register)
                 return LiveProcessor(prepared, settings, matcher,
                                      TASK if eye_mode else None, eye_threshold, phone_threshold,
                                      face_confidence=.75 if CLOUD else .5)
@@ -430,15 +486,15 @@ with view:
     else:
         if source_kind == FILE:
             if CLOUD:
-                st.caption("На сервер передаётся файл до 50 МБ. Обрабатывается первая минута без звука. Загружайте только записи с согласия участников.")
-                upload = st.file_uploader("Видеофайл", type=["mp4", "mov"], max_upload_size=50, disabled=running)
+                st.caption("MP4, MOV, AVI или MKV до 50 МБ. Файл передаётся на сервер. Обрабатывается первая минута без звука. Загружайте только записи с согласия участников.")
+                upload = st.file_uploader("Видеофайл", type=list(inputs.FORMATS), max_upload_size=50, disabled=running)
             else:
                 upload = st.file_uploader("Видеофайл", type=["mp4", "avi", "mov", "mkv"], disabled=running)
         else:
             upload = None
         address = None
         if source_kind == URL and CLOUD:
-            address = st.text_input("Ссылка на MP4 или MOV", value=inputs.EXAMPLE, disabled=running)
+            address = st.text_input("Ссылка на MP4, MOV, AVI или MKV", value=inputs.EXAMPLE, disabled=running)
             st.caption("Прямые HTTPS-ссылки с raw.githubusercontent.com или storage.googleapis.com без параметров. До 50 МБ, первая минута. Для других сайтов загрузите файл.")
         elif source_kind == URL:
             address = st.text_input("Адрес видео", placeholder="https://… или rtsp://…", disabled=running,
@@ -458,7 +514,8 @@ with view:
             if "browser_cache" in st.session_state:
                 st.session_state.pop("browser_cache").cleanup()
             st.session_state.job_source = source_kind
-            st.session_state.job = RunJob(source, settings, recognize, upload)
+            st.session_state.job = RunJob(
+                source, settings, recognize, upload, build_matcher(face_models, directory, references), sample_revision)
             st.rerun()
         if btn2.button("Остановить", disabled=not running, width="stretch"):
             job.stop.set()
@@ -476,6 +533,7 @@ with view:
             st.caption("Исходный кадр. Нажмите «Запустить» для обработки.")
         if job and not running and (job.upload_id != getattr(upload, "file_id", None) or
                                     settings != job.settings or recognize != job.recognize or
+                                    sample_revision != job.sample_revision or
                                    (source_kind == URL and address != job.source)):
             st.info("Показаны результаты прошлого запуска. Для применения настроек запустите обработку ещё раз.")
 
@@ -514,8 +572,9 @@ def results():
                 st.info("Загружаем модели и открываем видео…")
             elif frame is not None and (not finished or not rows):
                 st.image(frame, channels="BGR", width="stretch")
-    with stats_slot.container():
-        journal(rows, finished)
+    if not finished:
+        with stats_slot.container():
+            journal(rows)
 
 results()
 if not running:
@@ -527,6 +586,8 @@ if not running:
     with export_tab:
         export_section(done_rows, done_path)
     if done_path:
+        with stats_slot.container():
+            journal(done_rows, done_path)
         stats.caption("Скачать CSV и Word можно на вкладке «Отчёт и файлы».")
     if done_rows:
         with view:
