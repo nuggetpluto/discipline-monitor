@@ -49,7 +49,7 @@ class ClassroomModel:
         self.poses = YOLO(poses) if poses is not None else None
         self.lock = RLock()
 
-    def detect(self, frame, confidence):
+    def detect(self, frame, confidence, *, phone_filter=None):
         with self.lock:
             result = self.objects.predict(frame, conf=confidence, imgsz=416, verbose=False)[0]
             detections = []
@@ -62,6 +62,8 @@ class ClassroomModel:
                     phones.append((score, box))
                 elif kind in KINDS:
                     detections.append((kind, score, box))
+            if phone_filter is not None:
+                phones = phone_filter(phones, detections)
             if phones and self.poses is not None:
                 detections.extend(self.handheld_phones(frame, phones))
             return detections
@@ -73,14 +75,16 @@ class ClassroomModel:
             x0, y0, x1, y1 = map(round, xyxy)
             wrists = [(x, y) for x, y, score in points[9:11] if score >= .35]
             candidates.append(((x0, y0, x1-x0, y1-y0), wrists))
-        handheld = []
+        # Несколько рамок телефона у одной позы дают одно наблюдение.
+        handheld = {}
         for score, (x, y, w, h) in phones:
             center = (x + w / 2, y + h / 2)
             matches = [person for person, wrists in candidates
                        if any(math.dist(center, wrist) <= max(12, person[2] * .17, max(w, h) * .65) for wrist in wrists)]
             if len(matches) == 1:
-                handheld.append(("phone_usage", score, matches[0]))
-        return handheld
+                person = matches[0]
+                handheld[person] = max(score, handheld.get(person, 0.))
+        return [("phone_usage", score, person) for person, score in handheld.items()]
 
 
 def overlap(a, b):
@@ -141,7 +145,8 @@ class Monitor:
                 self.recent.popleft()
             for track_id, (kind, state) in list(self.pending.items()):
                 age = timestamp - state.last
-                if state.event is None and timestamp - state.start >= MIN_SECONDS[kind] and age <= 0.55:
+                # Время ожидания следующей рамки не входит в длительность события.
+                if state.event is None and state.last - state.start + 1e-9 >= MIN_SECONDS[kind] and age <= 0.55:
                     ident = track_id
                     clip = self.output / "segments" / f"event_{ident:04d}.mp4"
                     h, w = annotated.shape[:2]
@@ -177,7 +182,8 @@ class Monitor:
         unassigned = set(self.pending)
         for kind, confidence, box in sorted(detections, key=lambda row: -row[1]):
             candidates = [(overlap(box, self.pending[track][1].box), track) for track in unassigned
-                          if kind == self.pending[track][0]]
+                          if kind == self.pending[track][0]
+                          and (kind != "phone_usage" or timestamp - self.pending[track][1].last <= .55)]
             iou, track = max(candidates, default=(0, None))
             if iou >= 0.3:
                 unassigned.remove(track)
