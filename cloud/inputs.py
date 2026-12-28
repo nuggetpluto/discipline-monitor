@@ -10,6 +10,7 @@ import requests
 
 MAX_BYTES = 50 * 1024 * 1024
 EXAMPLE = "https://raw.githubusercontent.com/nuggetpluto/discipline-monitor/main/demo/food.mp4"
+FORMATS = {"mp4": "mov", "mov": "mov", "avi": "avi", "mkv": "matroska"}
 HOSTS = {"raw.githubusercontent.com", "storage.googleapis.com"}
 
 
@@ -17,7 +18,7 @@ def supported(url):
     try:
         parts = urlsplit(url)
         return (parts.scheme == "https" and parts.netloc in HOSTS
-                and parts.path.lower().endswith((".mp4", ".mov")) and not parts.fragment
+                and parts.path.lower().endswith(tuple("." + ext for ext in FORMATS)) and not parts.fragment
                 and not parts.query and not any(c.isspace() for c in url))
     except ValueError:
         return False
@@ -25,7 +26,7 @@ def supported(url):
 
 def fetch(url, target):
     if not supported(url):
-        raise ValueError("Нужна прямая ссылка HTTPS на MP4 или MOV с разрешённого сайта.")
+        raise ValueError("Нужна прямая ссылка HTTPS на MP4, MOV, AVI или MKV с разрешённого сайта.")
     deadline = time.monotonic() + 40
     with requests.get(url, timeout=(6, 12), stream=True, allow_redirects=False) as response:
         if response.status_code != 200:
@@ -38,8 +39,12 @@ def fetch(url, target):
 
 
 def prepare(source, directory, stop):
-    # Декодируем только контейнер MOV/MP4 из файла. Внешние ссылки запрещены.
-    incoming = directory / "input.mp4"
+    # Только перечисленные контейнеры, без автоматического выбора сетевого протокола.
+    ext = Path(urlsplit(source).path if isinstance(source, str) else source).suffix.lower()
+    container = FORMATS.get(ext[1:])
+    if not container:
+        raise ValueError("Неподдерживаемое расширение видео.")
+    incoming = directory / ("input" + ext)
     if isinstance(source, str):
         fetch(source, incoming)
     elif source != incoming:
@@ -49,7 +54,7 @@ def prepare(source, directory, stop):
     count = 0
     start = time.monotonic()
     try:
-        with incoming.open("rb") as stream, av.open(stream, format="mov", options={
+        with incoming.open("rb") as stream, av.open(stream, format=container, options={
                 "enable_drefs": "0", "use_absolute_path": "0", "protocol_whitelist": "pipe"}) as video:
             track = video.streams.video[0]
             if not (0 < track.width <= 3840 and 0 < track.height <= 3840 and
