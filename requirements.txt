@@ -1,0 +1,17 @@
+streamlit==1.67.0
+streamlit-webrtc==0.79.1
+ultralytics==8.4.223
+opencv-python==4.14.0.94
+av==19.0.2
+torch==2.15.0
+torchvision==0.29.2
+numpy==2.5.4
+pandas==3.1.1
+matplotlib==3.11.2
+python-docx==1.2.0
+psutil==7.2.2
+polars==2.2.0
+pyyaml==6.0.4
+scipy==1.18.1
+requests==2.34.2
+ultralytics-thop==2.2.5
