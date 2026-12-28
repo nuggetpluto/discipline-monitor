@@ -1,17 +1,24 @@
 import os
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
-import time
 from urllib.parse import urlsplit
 
-import av
 import cv2
 import pandas as pd
+import numpy as np
 import streamlit as st
-from streamlit_webrtc import VideoProcessorBase, WebRtcMode, webrtc_streamer
+from streamlit_webrtc import WebRtcMode, webrtc_streamer
 
-from modules.pipeline import ClassroomModel, FaceMatcher, KINDS, Monitor, report, run
+from modules.camera import LiveProcessor
+from modules.observations import CAMERA_PHONE_MIN
+from modules.review import playback, read_log, safe_file
+from modules.pipeline import ClassroomModel, FaceMatcher, KINDS, report, run
+
+CLOUD = globals().get("PUBLIC_APP", False)
+if CLOUD:
+    from cloud import inputs
 
 ROOT = Path(__file__).resolve().parent
 MODELS = Path(os.environ.get("DISCIPLINE_MODELS") or ROOT / "models").expanduser().resolve()
@@ -19,13 +26,61 @@ DEMO = ROOT / "demo" / "food.mp4"
 ENROLLMENT = os.environ.get("DISCIPLINE_ENROLLMENT")
 if ENROLLMENT:
     ENROLLMENT = Path(ENROLLMENT).expanduser().resolve()
-FACE_READY = bool(ENROLLMENT and ENROLLMENT.is_dir() and
-                  all((MODELS / name).is_file() for name in ("yunet.onnx", "sface.onnx")))
+FACE_MODELS = all((MODELS / name).is_file() for name in ("yunet.onnx", "sface.onnx"))
+FACE_READY = bool(FACE_MODELS and ENROLLMENT and ENROLLMENT.is_dir())
+TASK = Path(os.environ.get("DISCIPLINE_EYES") or MODELS / "face_landmarker.task")
+EYES_READY = TASK.is_file() and find_spec("mediapipe") is not None
+LAB = Path(os.environ["DISCIPLINE_LAB12"]) if os.environ.get("DISCIPLINE_LAB12") else None
+CONTROL = LAB / "data/demo.mp4" if LAB else None
+SESSION = Path(os.environ["DISCIPLINE_SESSION"]) if os.environ.get("DISCIPLINE_SESSION") else None
+ARCHIVE = "Запись с камеры · работа 12"
+ARCHIVE13 = "Запись с камеры · работа 13"
+SESSION13 = Path(os.environ["DISCIPLINE_SESSION13"]) if os.environ.get("DISCIPLINE_SESSION13") else None
+if CLOUD:
+    ENROLLMENT = CONTROL = SESSION = SESSION13 = None
+    FACE_READY = FACE_MODELS = EYES_READY = False
+SAMPLE = "Контрольное видео · 43 с"
+CAMERA = "Веб-камера"
+FILE = "Видео из файла"
+URL = "Видео по ссылке" if CLOUD else "Видеопоток по URL"
+DEMO_NAME = "Демонстрация"
+WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 
 @st.cache_resource(show_spinner=False)
-def get_model(models):
+def get_model(models, public=CLOUD):
+    if public:
+        from cloud.demo_detector import DemoDetector
+        return DemoDetector()
+    import torch
+    torch.set_num_threads(min(3, torch.get_num_threads()))
     return ClassroomModel(models / "violations_detector.pt", models / "yolo26n-pose.pt")
+
+
+@st.cache_resource(show_spinner="Подготовка моделей перед подключением камеры…")
+def camera_model(models, with_eyes):
+    # Не тратим время согласования WebRTC на первый импорт и прогрев моделей.
+    if with_eyes:
+        import mediapipe  # noqa: F401
+    model = get_model(models, CLOUD)
+    model.detect(np.zeros((416, 416, 3), dtype=np.uint8), .35)
+    return model
+
+
+@st.cache_resource(show_spinner="Подготовка модели для камеры…")
+def camera_assets(faces):
+    # В кэше сервера только общедоступные веса, без данных участников.
+    from models.download_faces import download, FILES
+    directory = TemporaryDirectory(prefix="monitor-model-")
+    folder = Path(directory.name)
+    if faces:
+        for name, (url, digest) in FILES.items():
+            download(folder, name, url, digest)
+    else:
+        download(folder, "face_landmarker.task",
+                 "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+                 "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff")
+    return directory
 
 
 def build_matcher(enabled):
@@ -37,9 +92,10 @@ class RunJob:
         self.directory = TemporaryDirectory(prefix="discipline-")
         self.output = Path(self.directory.name)
         if upload is not None:
-            stored = self.output / ("input" + Path(upload.name).suffix.lower())
+            stored = self.output / ("input.mp4" if CLOUD else "input" + Path(upload.name).suffix.lower())
             stored.write_bytes(upload.getbuffer())
             source = stored
+        self.upload_id = getattr(upload, "file_id", None)
         self.source = source
         self.settings = settings
         self.recognize = recognize
@@ -50,6 +106,7 @@ class RunJob:
         self.rows = []
         self.error = None
         self.done = False
+        self.detector = get_model(MODELS, CLOUD)
         self.worker = Thread(target=self.process, daemon=True)
         self.worker.start()
 
@@ -63,7 +120,10 @@ class RunJob:
 
     def process(self):
         try:
-            rows = run(self.source, get_model(MODELS), self.output, *self.settings,
+            source = self.source
+            if CLOUD and source != DEMO:
+                source = inputs.prepare(source, self.output, self.stop)
+            rows = run(source, self.detector, self.output, *self.settings,
                        face_matcher=build_matcher(self.recognize), on_frame=self.accept, stop=self.stop)
             report(rows, self.output / "report.docx",
                    source="Демонстрация на фотографии Budget Bento (John Norris, COCO 293044)."
@@ -72,7 +132,7 @@ class RunJob:
                 self.rows = rows
         except Exception as error:
             with self.lock:
-                self.error = str(error)
+                self.error = "Не удалось обработать видео. Проверьте формат, размер и доступность файла." if CLOUD else str(error)
         finally:
             with self.lock:
                 self.done = True
@@ -83,29 +143,9 @@ class RunJob:
             return frame, self.rows, self.error, self.done
 
 
-class LiveProcessor(VideoProcessorBase):
-    def __init__(self, settings, recognize):
-        self.directory = TemporaryDirectory(prefix="discipline-webcam-")
-        self.output = Path(self.directory.name)
-        self.monitor = Monitor(get_model(MODELS), self.output, *settings, face_matcher=build_matcher(recognize))
-        self.start = time.monotonic()
-        self.closed = False
-
-    def recv(self, frame):
-        image = frame.to_ndarray(format="bgr24")
-        if self.closed:
-            return frame
-        annotated = self.monitor.step(image, time.monotonic() - self.start, 24.)
-        return av.VideoFrame.from_ndarray(annotated, format="bgr24")
-
-    def finish(self):
-        with self.monitor.lock:
-            if not self.closed:
-                self.closed = True
-                report(self.monitor.finish(), self.output / "report.docx")
-
-
 def is_supported_url(address):
+    if CLOUD:
+        return inputs.supported(address)
     try:
         url = urlsplit(address)
         return (url.scheme in {"http", "https", "rtsp", "rtmp"} and bool(url.hostname)
@@ -114,159 +154,361 @@ def is_supported_url(address):
         return False
 
 
-def visible_rows(rows, output):
+def download_files(output, ready):
+    if ready and (output / "report.docx").is_file() and (output / "events.csv").is_file():
+        for col, label, name, mime in zip(st.columns(2), ("Скачать журнал CSV", "Скачать отчёт Word"),
+                                         ("events.csv", "report.docx"), ("text/csv", WORD)):
+            col.download_button(label, (output / name).read_bytes(), name, mime,
+                                on_click="ignore", width="stretch")
+
+
+def journal(rows, ready):
+    st.subheader("Журнал событий")
     if not rows:
-        st.caption("Журнал пока пуст.")
+        st.metric("События", 0)
+        st.caption("Обнаружений нужной длительности пока нет." if not ready else "Событий не обнаружено.")
         return
-    table = pd.DataFrame(rows).assign(Событие=lambda data: data["kind"].map(KINDS),
-                                       Секунд=lambda data: (data["end"] - data["start"]).round(2))
-    visible = table[["id", "start", "Событие", "Секунд", "identity"]].rename(
-        columns={"id": "№", "start": "Время, с", "identity": "Участник"})
-    st.dataframe(visible, hide_index=True, width="stretch", column_config={
-        "№": st.column_config.NumberColumn(width=35),
-        "Время, с": st.column_config.NumberColumn(format="%.1f", width=65),
-        "Событие": st.column_config.TextColumn(width=128),
-        "Секунд": st.column_config.NumberColumn(format="%.1f", width=56),
-    })
-    st.bar_chart(visible["Событие"].value_counts().rename("Событий"), horizontal=True)
-    event_id = st.selectbox("Видеофрагмент", visible["№"], key="clip_selection")
-    selected = next(row for row in rows if row["id"] == event_id)
-    path = output / selected["clip"]
-    if path.is_file():
-        st.download_button("Скачать фрагмент", path.read_bytes(), path.name, "video/mp4", key="clip_download")
+    total, known = st.columns(2)
+    total.metric("События", len(rows))
+    known.metric("С именем", sum(r["identity"] != "Неизвестный" for r in rows))
+    data = pd.DataFrame([{"№": r["id"], "Событие": KINDS[r["kind"]],
+                          "Время, с": f'{r["start"]:.1f}–{r["end"]:.1f}',
+                          "Длина, с": round(r["end"] - r["start"], 2),
+                          "Участник": r["identity"]} for r in rows])
+    st.dataframe(data, hide_index=True, width="stretch", column_config={
+        "Событие": st.column_config.TextColumn(width=130),
+        "№": st.column_config.NumberColumn(width=34),
+        "Длина, с": st.column_config.NumberColumn(format="%.2f", width=75)})
+    with st.expander("Статистика по событиям"):
+        st.bar_chart(data["Событие"].value_counts().rename("Событий"), horizontal=True,
+                     height=100 + 26 * data["Событие"].nunique(), color="#14766a")
 
 
-st.set_page_config(page_title="Мониторинг занятий", layout="wide", page_icon="▣")
+def export_section(rows, path):
+    if path is None:
+        st.info("Запустите обработку. После её завершения здесь появятся журнал и отчёт.")
+        return
+    st.subheader("Материалы сеанса")
+    download_files(path, True)
+    st.caption("Выберите эпизод на вкладке «Мониторинг», чтобы посмотреть или скачать видео.")
+    if rows:
+        st.dataframe(pd.DataFrame([{"№": r["id"], "Событие": KINDS[r["kind"]],
+            "Макс. оценка": f'{r["confidence"]:.1%}', "Участник": r["identity"]} for r in rows]),
+            hide_index=True, width="stretch")
+
+
+def clip_player(rows, output):
+    labels = {r["id"]: f'{KINDS[r["kind"]]} · {r["end"]-r["start"]:.2f} с · № {r["id"]}' for r in rows}
+    idx = st.selectbox("Видеофрагмент", list(labels), format_func=labels.get, key=f"pick_{output.name}")
+    row = next(r for r in rows if r["id"] == idx)
+    original = safe_file(output, row["clip"])
+    if "browser_cache" not in st.session_state:
+        st.session_state.browser_cache = TemporaryDirectory(prefix="classroom-preview-")
+    cache = Path(st.session_state.browser_cache.name) / output.name
+    cache.mkdir(exist_ok=True)
+    file = original
+    try:
+        file = playback(original, cache)
+        st.video(str(file), format="video/mp4")
+    except (OSError, ValueError, RuntimeError):
+        st.warning("Предпросмотр недоступен. Скачайте оригинал для просмотра.")
+    score = f'{row["confidence"]:.1%}'.replace(".", ",")
+    st.caption(f"Максимальная оценка детектора за эпизод — {score}.")
+    st.download_button("Скачать фрагмент", file.read_bytes(), original.name, "video/mp4",
+                       on_click="ignore", width="stretch")
+    if row["face"]:
+        pic, text = st.columns([1, 5])
+        pic.image(str(safe_file(output, row["face"])), width=86)
+        text.markdown(f'**{row["identity"]}**')
+        text.caption("Лицо из эпизода. Сопоставление выполняется после завершения события.")
+    elif row["kind"] in {"bottle", "food"}:
+        st.caption("Найден предмет. Кому он принадлежит, система не определяет.")
+    if row["kind"] == "closed_eyes":
+        st.caption("Оба глаза закрыты не менее 3 с. Чтобы оценить ситуацию, нужен просмотр записи.")
+    elif row["kind"] == "phone_usage":
+        st.caption("Рядом с кистью не менее 2 с обнаруживался предмет, похожий на телефон. Проверьте его по видео.")
+
+
+st.set_page_config(page_title="Мониторинг занятий", layout="wide", page_icon="🎓")
 st.markdown("""
 <style>
 [data-testid="stAppViewContainer"] {background: #f7f9fb;}
-[data-testid="stSidebar"] {background: #eaf0f4; border-right: 1px solid #d4dde4;}
-[data-testid="stMainBlockContainer"] {padding-top: 2.3rem; max-width: 1480px;}
-[data-testid="stMetric"] {background: #fff; padding: .7rem 1rem; border: 1px solid #e1e8ed; border-radius: .55rem;}
-h1 {letter-spacing: -.035em;}
+[data-testid="stSidebar"] {background: #eef4f5; border-right: 1px solid #d4dde4;}
+[data-testid="stMainBlockContainer"] {padding-top: 3.4rem; max-width: 1540px;}
+[data-testid="stMetric"] {background: #fff; padding: .5rem 1rem; border: 1px solid #dbe5e8; border-radius: .65rem;}
+[data-testid="stMetricValue"] {color: #0d6559; font-size: 1.65rem;}
+[data-testid="stVideo"] video, [data-testid="stImage"] img {border-radius: .65rem;}
+h1 {letter-spacing: -.035em; font-size: 2rem;}
 </style>
 """, unsafe_allow_html=True)
 st.title("Мониторинг занятий")
-
-if "job" not in st.session_state:
-    st.session_state.job = None
-if "camera" not in st.session_state:
-    st.session_state.camera = None
+st.session_state.setdefault("job", None)
+st.session_state.setdefault("camera", None)
 job = st.session_state.job
 running = job is not None and not job.snapshot()[3]
+camera = st.session_state.camera
+archives = {label: folder for label, folder in [(ARCHIVE, SESSION), (ARCHIVE13, SESSION13)]
+            if folder and all((folder / f).is_file() for f in ("events.csv", "report.docx"))}
+examples = list(archives) + ([SAMPLE] if CONTROL and CONTROL.is_file() else []) + [DEMO_NAME]
+with st.sidebar:
+    st.header("Источник видео")
+    sources = ["Примеры" if len(examples) > 1 else DEMO_NAME, CAMERA, FILE, URL]
+    source_kind = st.radio("Источник", sources, disabled=running, label_visibility="collapsed")
+    if source_kind == "Примеры":
+        source_kind = st.selectbox("Запись", examples, disabled=running, label_visibility="collapsed")
+    st.divider()
+
+monitor_tab, face_tab, export_tab = st.tabs(["Мониторинг", "Лица", "Отчёт и файлы"])
+if CLOUD:
+    monitor_tab.caption("Streamlit Cloud · [Код на GitHub](https://github.com/nuggetpluto/discipline-monitor)")
+
+if camera and source_kind != CAMERA and not camera.closed:
+    camera.finish()
+if source_kind in archives:
+    archive_path = archives[source_kind]
+    with st.sidebar:
+        st.markdown("**Параметры записи**")
+        st.write("Порог для глаз — 0,40  \nЗакрытие глаз — от 3 с  \nТелефон у кисти — от 2 с  \nБутылка — от 1,5 с  \nБуфер — 3 с")
+        st.caption("Для новой обработки выберите другой источник.")
+    monitor_tab.caption(f"{source_kind} · Сохранённый сеанс без звука")
+    try:
+        rows = read_log(archive_path)
+        with export_tab:
+            export_section(rows, archive_path)
+        with face_tab:
+            st.subheader("Лица из сохранённых событий")
+            st.caption("Сопоставление проводилось при записи. Предметы без привязки к человеку остаются без имени.")
+            for r in rows:
+                if r["face"]:
+                    st.image(str(safe_file(archive_path, r["face"])), width=105,
+                             caption=f'№ {r["id"]} · {r["identity"]}')
+        left, right = monitor_tab.columns([1.13, 1], gap="medium")
+        with left:
+            if rows:
+                clip_player(rows, archive_path)
+        with right:
+            journal(rows, True)
+            st.caption("Время в журнале указано без буфера. Фрагменты могут включать до трёх секунд после события.")
+            note = archive_path / "review.txt"
+            if note.is_file():
+                st.subheader("Проверка по видео")
+                st.text(note.read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError) as error:
+        st.error(f"Не удалось прочитать запись. {error}")
+    st.stop()
+
+live = source_kind == CAMERA
+if job is not None and st.session_state.get("job_source") != source_kind:
+    job = None
+locked = running or bool(live and camera and not camera.closed)
+if CLOUD and live:
+    try:
+        import mediapipe
+        TASK = Path(camera_assets(False).name) / "face_landmarker.task"
+        EYES_READY = True
+    except Exception:
+        monitor_tab.info("Модель глаз недоступна. Камера проверяет позу сна.")
+    FACE_MODELS = True
+
+with face_tab:
+    st.subheader("Сопоставление лиц")
+    st.write("Для телефона и закрытия глаз можно сверить лицо из эпизода с образцом. Для еды и бутылки имя не назначается.")
+    recognize = False
+    if FACE_READY:
+        recognize = st.checkbox("Сопоставлять лица с локальной базой", disabled=locked)
+    register = False
+    if live and FACE_MODELS:
+        if CLOUD:
+            st.caption("Кадры обрабатываются на сервере. Снимок лица может войти в отчёт. Используйте только свой образец.")
+        register = st.checkbox("Использовать мой образец на время показа", disabled=locked)
+        if register:
+            st.info("Вернитесь в «Мониторинг». После Start посмотрите в камеру и нажмите «Запомнить лицо».")
+            if CLOUD:
+                try:
+                    MODELS = Path(camera_assets(True).name)
+                except Exception:
+                    register = False
+                    st.warning("Модели сравнения лиц недоступны. Камера работает без сопоставления.")
+    elif not live:
+        st.caption("Для регистрации своего образца выберите источник «Веб-камера».")
+    else:
+        st.caption("Для сопоставления лиц установите YuNet и SFace из models/README.md.")
+    st.caption("Образец с камеры действует до Stop. Сохранённые фрагменты и отчёт доступны до очистки сеанса.")
 
 with st.sidebar:
-    st.header("Настройки")
-    source_kind = st.radio("Источник", ["Демонстрация", "Видео из файла", "Видеопоток по URL", "Веб-камера"],
-                           disabled=running)
-    confidence = st.slider("Порог уверенности", .1, 1., .35, .05, disabled=running)
-    buffer = st.slider("Буфер записи, с", 1, 30, 3, disabled=running)
-    stride = st.slider("Обрабатывать каждый N-й кадр", 1, 5, 2, disabled=running)
-    classes = [name for name, label in KINDS.items() if st.checkbox(label, value=True, disabled=running)]
-    recognize = st.checkbox("Сопоставлять лица с локальной базой", disabled=not FACE_READY or running)
-    if ENROLLMENT and not FACE_READY:
-        st.caption("Проверьте папку образцов и файлы YuNet и SFace по инструкции в models/README.md.")
+    st.subheader("Настройки")
+    confidence = st.slider("Порог уверенности", .1, 1., .35, .05, disabled=locked)
+    eye_mode = live and EYES_READY
+    types = ("closed_eyes" if eye_mode else "sleeping", "phone_usage", "bottle", "food")
+    labels = [KINDS[k] for k in types]
+    chosen = st.multiselect("События", labels, default=labels, disabled=locked,
+                            key="camera_types" if eye_mode else "video_types")
+    classes = [k for k in types if KINDS[k] in chosen]
+    with st.expander("Дополнительные настройки"):
+        buffer = st.slider("Буфер записи, с", 1, 10 if CLOUD else 30, 3, disabled=locked)
+        stride = st.slider("Обрабатывать каждый N-й кадр", 1, 5, 2, disabled=locked, key="step_video") if not live else 1
+        eye_threshold, phone_threshold = .8, CAMERA_PHONE_MIN
+        if eye_mode:
+            eye_threshold = st.slider("Порог закрытия глаз", .20, .95, .40, .05, disabled=locked)
+            phone_threshold = st.slider("Порог для телефона", .1, 1., CAMERA_PHONE_MIN, .05, disabled=locked)
+            st.caption("Оба глаза закрыты от 3 с. Для телефона действует больший из двух порогов. Порог для бутылки от 0,60.")
     settings = confidence, buffer, stride, classes
-    if st.button("Очистить журнал", disabled=running or (st.session_state.camera is not None and not st.session_state.camera.closed)):
-        if job is not None:
-            job.directory.cleanup()
-        if st.session_state.camera is not None:
-            st.session_state.camera.directory.cleanup()
+    if st.button("Очистить журнал", disabled=locked):
+        if st.session_state.job is not None:
+            st.session_state.job.directory.cleanup()
+        if camera:
+            camera.directory.cleanup()
+        if "browser_cache" in st.session_state:
+            st.session_state.pop("browser_cache").cleanup()
         st.session_state.job = None
         st.session_state.camera = None
         st.rerun()
 
 missing = [name for name in ("violations_detector.pt", "yolo26n-pose.pt") if not (MODELS / name).is_file()]
-if missing:
-    st.error("В папке моделей отсутствуют файлы: " + ", ".join(missing) + ". См. models/README.md.")
+if missing and not CLOUD:
+    st.error("Отсутствуют файлы моделей — " + ", ".join(missing))
     st.stop()
 
-view, journal = st.columns([5, 4], gap="large")
+view, stats = monitor_tab.columns([1.13, 1], gap="medium")
 with view:
-    st.subheader("Видео")
-    upload = st.file_uploader("Видеофайл", type=["mp4", "avi", "mov", "mkv"], disabled=running) if source_kind == "Видео из файла" else None
-    address = st.text_input("Адрес видео", placeholder="https://… или rtsp://…",
-                            help="Используйте прямую ссылку на доверенный источник без паролей в адресе.",
-                            disabled=running) if source_kind == "Видеопоток по URL" else None
+    if live:
+        st.subheader("Веб-камера")
+        if not classes:
+            st.info("Выберите хотя бы один тип события в настройках.")
+        else:
+            if CLOUD:
+                st.caption("При Start видео без звука передаётся на сервер Streamlit. Снимайте только с согласия участников. Если сеть блокирует камеру, выберите видео из файла.")
+            else:
+                st.caption("Видео обрабатывается локально, без звука. После Stop откроются фрагменты и отчёт.")
+            if register:
+                st.caption("После Start посмотрите в камеру и нажмите «Запомнить лицо».")
+            prepared = camera_model(MODELS, eye_mode)
 
-    if source_kind == "Веб-камера" and not classes:
-        st.info("Выберите хотя бы один тип события в настройках.")
-        if st.session_state.camera is not None:
-            st.session_state.camera.finish()
-    elif source_kind == "Веб-камера":
-        context = webrtc_streamer(key="classroom-camera", mode=WebRtcMode.SENDRECV,
-                                  media_stream_constraints={"video": {"width": 640}, "audio": False},
-                                  video_processor_factory=lambda: LiveProcessor(settings, recognize))
-        processor = context.video_processor
-        if processor is not None:
-            st.session_state.camera = processor
-        elif st.session_state.camera is not None:
-            st.session_state.camera.finish()
+            def factory():
+                matcher = build_matcher(recognize)
+                if register and matcher is None:
+                    with TemporaryDirectory() as empty:
+                        matcher = FaceMatcher(MODELS, empty)
+                return LiveProcessor(prepared, settings, matcher,
+                                     TASK if eye_mode else None, eye_threshold, phone_threshold)
+
+            context = webrtc_streamer(key="classroom-camera", mode=WebRtcMode.SENDRECV,
+                                      media_stream_constraints={"video": {"width": 960, "height": 540}, "audio": False},
+                                      media_toggle_controls=False, video_processor_factory=factory,
+                                      rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}] if CLOUD else []})
+            proc = context.video_processor
+            if proc is not None:
+                if camera is not proc:
+                    st.session_state.camera = proc
+                    st.rerun()
+                if register and st.button("Запомнить лицо", type="primary"):
+                    proc.enroll()
+            elif camera is not None and not camera.closed:
+                camera.finish()
+                st.rerun()
     else:
-        if st.session_state.camera is not None:
-            st.session_state.camera.finish()
-        source = DEMO if source_kind == "Демонстрация" else address
-        ready = bool(upload) if source_kind == "Видео из файла" else (
-            DEMO.is_file() if source_kind == "Демонстрация" else bool(address and is_supported_url(address))
-        )
-        controls = st.columns([1.35, 1.50, 2.45])
-        if controls[0].button("Запустить", type="primary", disabled=running or not ready or not classes):
-            if job is not None:
-                job.directory.cleanup()
-            st.session_state.camera = None
+        if source_kind == FILE:
+            if CLOUD:
+                st.caption("На сервер передаётся файл до 50 МБ. Обрабатывается первая минута без звука. Загружайте только записи с согласия участников.")
+                upload = st.file_uploader("Видеофайл", type=["mp4", "mov"], max_upload_size=50, disabled=running)
+            else:
+                upload = st.file_uploader("Видеофайл", type=["mp4", "avi", "mov", "mkv"], disabled=running)
+        else:
+            upload = None
+        address = None
+        if source_kind == URL and CLOUD:
+            address = st.text_input("Ссылка на MP4 или MOV", value=inputs.EXAMPLE, disabled=running)
+            st.caption("Прямые HTTPS-ссылки с raw.githubusercontent.com или storage.googleapis.com без параметров. До 50 МБ, первая минута. Для других сайтов загрузите файл.")
+        elif source_kind == URL:
+            address = st.text_input("Адрес видео", placeholder="https://… или rtsp://…", disabled=running,
+                                    value=os.environ.get("DISCIPLINE_EXAMPLE_URL", ""),
+                                    help="Только доверенные источники без паролей в адресе.")
+        if source_kind == SAMPLE:
+            st.caption("Контрольный ролик из работы 12 · 43 с · Здесь оценивается поза сна. Закрытие глаз проверяет веб-камера.")
+        if source_kind == DEMO_NAME:
+            st.caption("Демо · 8,2 с · [Budget Bento](https://www.flickr.com/photos/john-norris/4321379116/), John Norris · [CC BY-SA 2.0](https://creativecommons.org/licenses/by-sa/2.0/). Снимок масштабирован и повторён.")
+        source = {DEMO_NAME: DEMO, SAMPLE: CONTROL}.get(source_kind, address)
+        ready = bool(upload) if source_kind == FILE else (
+            source.is_file() if isinstance(source, Path) else bool(address and is_supported_url(address)))
+        btn1, btn2 = st.columns(2)
+        if btn1.button("Запустить", type="primary", disabled=running or not ready or not classes, width="stretch"):
+            if st.session_state.job is not None:
+                st.session_state.job.directory.cleanup()
+            if "browser_cache" in st.session_state:
+                st.session_state.pop("browser_cache").cleanup()
+            st.session_state.job_source = source_kind
             st.session_state.job = RunJob(source, settings, recognize, upload)
             st.rerun()
-        if controls[1].button("Остановить", disabled=not running):
+        if btn2.button("Остановить", disabled=not running, width="stretch"):
             job.stop.set()
         if not classes:
             st.info("Выберите хотя бы один тип события в настройках.")
         elif address and not ready:
-            st.caption("Введите прямой HTTP(S), RTSP или RTMP адрес.")
-        elif source_kind == "Демонстрация" and not running:
-            if ready:
-                st.caption("Демо · 8,2 с. Два объекта на одном снимке с едой.")
-            else:
-                st.warning("Не найден demo/food.mp4. Восстановите файл или выберите своё видео.")
+            st.caption("Проверьте адрес и расширение файла." if CLOUD else "Введите прямой HTTP(S), RTSP или RTMP адрес.")
+        if job is None and isinstance(source, Path) and ready:
+            cap = cv2.VideoCapture(str(source))
+            cap.set(cv2.CAP_PROP_POS_MSEC, 1000)
+            ok, frame = cap.read()
+            cap.release()
+            if ok:
+                st.image(frame, channels="BGR", width="stretch")
+            st.caption("Исходный кадр. Нажмите «Запустить» для обработки.")
+        if job and not running and (job.upload_id != getattr(upload, "file_id", None) or
+                                    settings != job.settings or recognize != job.recognize or
+                                   (source_kind == URL and address != job.source)):
+            st.info("Показаны результаты прошлого запуска. Для применения настроек запустите обработку ещё раз.")
 
 
-@st.fragment(run_every=.6)
-def player():
-    current = st.session_state.job
-    if source_kind != "Веб-камера" and current is not None:
-        frame, _, error, done = current.snapshot()
-        if frame is not None:
-            st.image(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), width="stretch")
-        elif not done:
-            st.info("Загружаем модели и открываем видео. Первый запуск может занять больше времени.")
-        if error:
-            st.error(error)
-        if done and running:
+frame_slot = view.empty()
+notice_slot = stats.empty()
+stats_slot = stats.empty()
+
+
+@st.fragment(run_every=.65 if running or (live and camera and not camera.closed) else None)
+def results():
+    rows, output, finished = [], None, False
+    if live and camera is not None:
+        rows, output, finished = camera.monitor.snapshot(), camera.output, camera.closed
+        with notice_slot.container():
+            if not finished:
+                if camera.enrollment:
+                    st.write(camera.enrollment)
+                if "closed_eyes" in camera.monitor.enabled:
+                    obs = camera.measurement
+                    st.caption(f"Глаза · левый {obs[0]:.2f} · правый {obs[1]:.2f} · порог {camera.threshold:.2f}"
+                               if obs else "Для оценки глаз нужно одно хорошо видимое лицо.")
+                st.caption("Запись появится в журнале после окончания события и буфера.")
+            if "closed_eyes" in camera.monitor.enabled:
+                duration = f"{camera.monitor.longest_closed:.2f}".replace(".", ",")
+                st.caption(f"Самое долгое закрытие глаз по детектору — {duration} с. Для записи нужно 3 с подряд.")
+    elif not live and job is not None:
+        frame, rows, error, finished = job.snapshot()
+        output = job.output
+        if finished and running:
             st.rerun()
+        with frame_slot.container():
+            if error:
+                st.error(error)
+            elif not finished and frame is None:
+                st.info("Загружаем модели и открываем видео…")
+            elif frame is not None and (not finished or not rows):
+                st.image(frame, channels="BGR", width="stretch")
+    with stats_slot.container():
+        journal(rows, finished)
 
-@st.fragment(run_every=1.2)
-def dashboard():
-    st.subheader("Журнал")
-    camera = st.session_state.camera
-    current = st.session_state.job
-    if source_kind == "Веб-камера" and camera is not None:
-        rows, output = camera.monitor.snapshot(), camera.output
-        finished = camera.closed
-    elif source_kind != "Веб-камера" and current is not None:
-        _, rows, _, finished = current.snapshot()
-        output = current.output
-    else:
-        rows, output, finished = [], None, False
-    st.metric("События", len(rows))
-    visible_rows(rows, output)
-    if finished and (output / "report.docx").is_file():
-        csv_path = output / "events.csv"
-        if csv_path.is_file():
-            st.download_button("Скачать журнал CSV", csv_path.read_bytes(), "events.csv", "text/csv")
-        st.download_button("Скачать отчёт Word", (output / "report.docx").read_bytes(),
-                           "report.docx",
-                           "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-
-with view:
-    player()
-with journal:
-    dashboard()
+results()
+if not running:
+    done_rows, done_path = [], None
+    if live and camera and camera.closed:
+        done_rows, done_path = camera.monitor.snapshot(), camera.output
+    elif not live and job and job.snapshot()[3]:
+        done_rows, done_path = job.snapshot()[1], job.output
+    with export_tab:
+        export_section(done_rows, done_path)
+    if done_path:
+        stats.caption("Скачать CSV и Word можно на вкладке «Отчёт и файлы».")
+    if done_rows:
+        with view:
+            clip_player(done_rows, done_path)
+else:
+    export_tab.info("Отчёт будет доступен после завершения обработки.")
