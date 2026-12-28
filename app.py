@@ -1,4 +1,6 @@
+import logging
 import os
+from contextlib import closing
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +14,7 @@ import streamlit as st
 from streamlit_webrtc import WebRtcMode, webrtc_streamer
 
 from modules.camera import LiveProcessor
-from modules.observations import CAMERA_PHONE_MIN
+from modules.observations import CAMERA_PHONE_MIN, EyeDetector
 from modules.review import playback, read_log, safe_file
 from modules.pipeline import ClassroomModel, FaceMatcher, KINDS, report, run
 
@@ -80,6 +82,10 @@ def camera_assets(faces):
         download(folder, "face_landmarker.task",
                  "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
                  "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff")
+        # MediaPipe загружает системные библиотеки при создании детектора.
+        # Проверяем до WebRTC, не сохраняя экземпляр между сеансами.
+        with closing(EyeDetector(folder / "face_landmarker.task")) as probe:
+            probe.read(np.zeros((240, 320, 3), dtype=np.uint8))
     return directory
 
 
@@ -303,11 +309,11 @@ if job is not None and st.session_state.get("job_source") != source_kind:
 locked = running or bool(live and camera and not camera.closed)
 if CLOUD and live:
     try:
-        import mediapipe
         TASK = Path(camera_assets(False).name) / "face_landmarker.task"
         EYES_READY = True
     except Exception:
-        monitor_tab.info("Модель глаз недоступна. Камера проверяет позу сна.")
+        logging.getLogger(__name__).exception("Не удалось запустить детектор глаз")
+        monitor_tab.warning("Модель глаз недоступна. Камера проверяет позу сна.")
     FACE_MODELS = True
 
 with face_tab:
