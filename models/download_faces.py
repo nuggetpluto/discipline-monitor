@@ -1,4 +1,4 @@
-"""Загрузка двух необязательных моделей OpenCV Zoo для локального сопоставления лиц."""
+"""Загрузка проверенных весов OpenCV Zoo и Google Face Landmarker."""
 
 from hashlib import sha256
 import os
@@ -9,6 +9,7 @@ import requests
 
 
 BASE = "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/"
+LANDMARKER = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 FILES = {
     "yunet.onnx": (
         "face_detection_yunet/face_detection_yunet_2023mar.onnx",
@@ -32,7 +33,8 @@ def download(folder, name, relative_url, checksum):
     digest = sha256()
     with TemporaryDirectory(dir=folder) as staging:
         temp = Path(staging) / name
-        with requests.get(BASE + relative_url, stream=True, timeout=(10, 60)) as response:
+        url = LANDMARKER if relative_url == LANDMARKER else BASE + relative_url
+        with requests.get(url, stream=True, timeout=(10, 60)) as response:
             response.raise_for_status()
             with temp.open("wb") as stream:
                 for block in response.iter_content(256 * 1024):
