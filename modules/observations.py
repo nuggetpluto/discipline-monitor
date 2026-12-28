@@ -9,19 +9,21 @@ MAX_GAP = 0.45
 RATE = 10
 CAMERA_BOTTLE_MIN = .60
 CAMERA_PHONE_MIN = .75
-# Импортируется только локальным приложением Streamlit.
+# Событие доступно при подключённом детекторе глаз.
 KINDS["closed_eyes"] = "Глаза закрыты"
 MIN_SECONDS["closed_eyes"] = 3.0
 
 
 class EyeDetector:
     """Условие проверяется только на одном видимом лице."""
-    def __init__(self, task):
+    def __init__(self, task, face_confidence=.5):
         import mediapipe as mp
         self.mp = mp
         vision = mp.tasks.vision
         options = vision.FaceLandmarkerOptions(
             base_options=mp.tasks.BaseOptions(model_asset_path=str(task)),
+            min_face_detection_confidence=face_confidence,
+            min_face_presence_confidence=face_confidence,
             num_faces=2, output_face_blendshapes=True)
         self.landmarker = vision.FaceLandmarker.create_from_options(options)
 
