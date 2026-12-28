@@ -38,7 +38,35 @@ class Pending:
     box: tuple
     event: Event | None = None
     writer: object = None
-    face_frames: list = field(default_factory=list)
+    # Номера исходных кадров и области участника, без копий изображений.
+    face_boxes: dict = field(default_factory=dict)
+    clip_start: int = 0
+
+
+def segment_faces(path, boxes, clip_start, stride):
+    """Читаем закрытый MP4. Не ищем посторонние лица в хвосте записи."""
+    reader = cv2.VideoCapture(str(path))
+    try:
+        if not reader.isOpened():
+            raise OSError("Не удалось открыть сохранённый фрагмент для анализа лиц")
+        index = clip_start
+        last = max(boxes)
+        # На камере с низким FPS нужен хотя бы один образец в секунду.
+        step = max(1, min(10, round(reader.get(cv2.CAP_PROP_FPS))))
+        while index <= last and reader.grab():
+            if (index - clip_start) % step == 0:
+                # На пропущенном кадре действует последняя рамка текущего шага YOLO.
+                box = next((boxes[j] for j in range(index, index-stride, -1) if j in boxes), None)
+                if box is not None:
+                    ok, frame = reader.retrieve()
+                    if ok:
+                        x, y, w, h = box
+                        patch = frame[max(0, y):max(0, y+h), max(0, x):max(0, x+w)]
+                        if patch.size:
+                            yield patch
+            index += 1
+    finally:
+        reader.release()
 
 
 class ClassroomModel:
@@ -121,8 +149,10 @@ class Monitor:
         state.writer.release()
         state.event.end = round(state.last, 3)
         state.event.confidence = round(state.confidence, 4)
-        if self.face_matcher and kind in {"sleeping", "phone_usage"} and state.face_frames:
-            identity, crop = self.face_matcher.choose(state.face_frames)
+        if self.face_matcher and state.face_boxes:
+            samples = segment_faces(self.output / state.event.clip, state.face_boxes,
+                                    state.clip_start, self.stride)
+            identity, crop = self.face_matcher.choose(samples)
             if crop is not None:
                 path = self.output / "faces" / f"event_{state.event.id:04d}.jpg"
                 path.parent.mkdir(exist_ok=True)
@@ -145,6 +175,9 @@ class Monitor:
                 self.recent.popleft()
             for track_id, (kind, state) in list(self.pending.items()):
                 age = timestamp - state.last
+                if (self.face_matcher and kind in {"phone_usage", "sleeping", "closed_eyes"}
+                        and state.last == timestamp and self.frame_index % self.stride == 0):
+                    state.face_boxes[self.frame_index] = state.box
                 # Время ожидания следующей рамки не входит в длительность события.
                 if state.event is None and state.last - state.start + 1e-9 >= MIN_SECONDS[kind] and age <= 0.55:
                     ident = track_id
@@ -156,27 +189,18 @@ class Monitor:
                         raise OSError("Не удалось открыть запись видеофрагмента")
                     state.event = Event(ident, kind, round(state.start, 3), round(state.last, 3),
                                         state.confidence, str(clip.relative_to(self.output)))
+                    state.clip_start = self.frame_index
                     for marked_time, marked_frame in self.recent:
                         if marked_time >= state.start:
                             state.writer.write(marked_frame)
+                            state.clip_start -= 1
                 if state.event is None and age > 0.55 or state.event is not None and age > self.buffer:
                     self.close_track(track_id)
                 elif state.event is not None:
                     state.writer.write(annotated)
-                    if self.face_matcher and kind in {"phone_usage", "sleeping"} and age <= 0.25:
-                        self.collect_face_frame(state, frame, fps)
             self.recent.append((timestamp, annotated))
             self.frame_index += 1
             return annotated
-
-    def collect_face_frame(self, state, frame, fps):
-        if self.frame_index % max(1, round(fps)) != 0:
-            return
-        x, y, w, h = state.box
-        crop = frame[max(0, y):max(0, y+h), max(0, x):max(0, x+w)]
-        if crop.size:
-            if len(state.face_frames) < 12:
-                state.face_frames.append(crop.copy())
 
     def observe(self, detections, timestamp):
         unassigned = set(self.pending)
@@ -212,11 +236,13 @@ class Monitor:
 
 
 class FaceMatcher:
-    def __init__(self, models, enrollment):
+    def __init__(self, models, enrollment=None):
         models = Path(models)
         self.detector = cv2.FaceDetectorYN.create(str(models / "yunet.onnx"), "", (320, 320), score_threshold=.85)
         self.recognizer = cv2.FaceRecognizerSF.create(str(models / "sface.onnx"), "")
         self.enrolled = {}
+        if enrollment is None:
+            return
         for person in sorted(Path(enrollment).glob("*")):
             if not person.is_dir():
                 continue
@@ -226,7 +252,7 @@ class FaceMatcher:
                 if extracted is not None:
                     self.enrolled.setdefault(person.name, []).append(extracted[1])
 
-    def extract(self, frame):
+    def candidate(self, frame):
         h, w = frame.shape[:2]
         if min(h, w) < 40:
             return None
@@ -236,15 +262,25 @@ class FaceMatcher:
             return None
         face = faces[0]
         aligned = self.recognizer.alignCrop(frame, face)
-        embedding = self.recognizer.feature(aligned).copy()
-        return aligned, embedding, float(face[2] * face[3])
+        gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
+        sharpness = cv2.Laplacian(gray, cv2.CV_64F).var()
+        quality = float(face[2] * face[3]) * (1 + min(sharpness / 200., 1.))
+        return aligned, quality
+
+    def extract(self, frame):
+        found = self.candidate(frame)
+        if found is None:
+            return None
+        aligned, quality = found
+        return aligned, self.recognizer.feature(aligned).copy(), quality
 
     def choose(self, frames):
-        best = max((item for frame in frames if (item := self.extract(frame)) is not None),
-                   key=lambda row: row[2], default=None)
+        best = max((item for frame in frames if (item := self.candidate(frame)) is not None),
+                   key=lambda row: row[1], default=None)
         if best is None:
             return "Неизвестный", None
-        crop, embedding, _ = best
+        crop, _ = best
+        embedding = self.recognizer.feature(crop).copy()
         ranking = sorted(((max(self.recognizer.match(embedding, known, cv2.FaceRecognizerSF_FR_COSINE)
                                for known in embeddings), identity) for identity, embeddings in self.enrolled.items()),
                          reverse=True)
@@ -284,7 +320,7 @@ def report(rows, output, source=None):
         cell.text = title
     for row in rows:
         values = (f'{row["start"]:.1f}–{row["end"]:.1f}', KINDS[row["kind"]],
-                  row["identity"], f'{row["confidence"]:.0%}', Path(row["clip"]).name)
+                  row["identity"], f'{row["confidence"]:.0%}', row["clip"])
         for cell, value, width in zip(table.add_row().cells, values, widths):
             cell.text = value
             cell.width = width

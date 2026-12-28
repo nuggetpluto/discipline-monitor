@@ -137,30 +137,7 @@ class LiveMonitor(Monitor):
     def step(self, frame, timestamp, fps):
         self.model.timestamp = timestamp
         marked = super().step(frame, timestamp, fps)
-        for kind, state in self.pending.values():
-            if kind == "closed_eyes" and state.event and state.last == timestamp:
-                self.collect_face_frame(state, frame, fps)
         return marked
-
-    def close_track(self, track_id):
-        kind, state = self.pending[track_id]
-        super().close_track(track_id)
-        if kind == "closed_eyes" and state.event and self.face_matcher and state.face_frames:
-            name, crop = self.face_matcher.choose(state.face_frames)
-            if crop is not None:
-                photo = self.output / "faces" / f"event_{track_id:04d}.jpg"
-                photo.parent.mkdir(exist_ok=True)
-                if cv2.imwrite(str(photo), crop):
-                    state.event.identity = name
-                    state.event.face = str(photo.relative_to(self.output))
-
-    def collect_face_frame(self, state, frame, fps):
-        # Первый кадр сразу после подтверждения важен для коротких событий.
-        if not state.face_frames or self.frame_index % max(1, round(fps / 2)) == 0:
-            x, y, w, h = state.box
-            crop = frame[max(0, y):max(0, y+h), max(0, x):max(0, x+w)]
-            if crop.size and len(state.face_frames) < 12:
-                state.face_frames.append(crop.copy())
 
 
 def fit_frame(frame):
