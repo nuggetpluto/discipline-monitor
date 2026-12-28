@@ -259,7 +259,7 @@ def report(rows, output, source=None):
     for border in document.styles["Title"].element.xpath(".//w:pBdr"):
         border.getparent().remove(border)
     document.add_paragraph("Журнал событий в аудитории", style="Title")
-    document.add_paragraph(f"Система выделила {len(rows)} событий для просмотра. "
+    document.add_paragraph(f"Количество событий для просмотра — {len(rows)}. "
                            "Интервалы отсчитаны от начала видеозаписи.")
     if source:
         document.add_paragraph(source)
