@@ -18,6 +18,9 @@ KINDS = {
 MIN_SECONDS = {"sleeping": 3.0, "phone_usage": 2.0, "bottle": 1.5, "food": 1.5}
 
 
+HAND_OBJECTS = {"bottle", "food"}
+
+
 @dataclass
 class Event:
     id: int
@@ -41,9 +44,11 @@ class Pending:
     # Номера исходных кадров и области участника, без копий изображений.
     face_boxes: dict = field(default_factory=dict)
     clip_start: int = 0
+    ambiguous: bool = False
+    contact_times: dict = field(default_factory=dict)
 
 
-def segment_faces(path, boxes, clip_start, stride):
+def segment_faces(path, boxes, clip_start, stride, *, exact=False):
     """Читаем закрытый MP4. Не ищем посторонние лица в хвосте записи."""
     reader = cv2.VideoCapture(str(path))
     try:
@@ -54,7 +59,9 @@ def segment_faces(path, boxes, clip_start, stride):
         # На камере с низким FPS нужен хотя бы один образец в секунду.
         step = max(1, min(10, round(reader.get(cv2.CAP_PROP_FPS))))
         while index <= last and reader.grab():
-            if (index - clip_start) % step == 0:
+            # Для предмета берём только кадры с подтверждённой связью с кистью.
+            sample = index in boxes if exact else (index - clip_start) % step == 0
+            if sample:
                 # На пропущенном кадре действует последняя рамка текущего шага YOLO.
                 box = next((boxes[j] for j in range(index, index-stride, -1) if j in boxes), None)
                 if box is not None:
@@ -63,7 +70,7 @@ def segment_faces(path, boxes, clip_start, stride):
                         x, y, w, h = box
                         patch = frame[max(0, y):max(0, y+h), max(0, x):max(0, x+w)]
                         if patch.size:
-                            yield patch
+                            yield (index, patch) if exact else patch
             index += 1
     finally:
         reader.release()
@@ -96,23 +103,48 @@ class ClassroomModel:
                 detections.extend(self.handheld_phones(frame, phones))
             return detections
 
-    def handheld_phones(self, frame, phones):
+    def people(self, frame):
         pose = self.poses.predict(frame, conf=.25, imgsz=416, verbose=False)[0]
+        if not len(pose.boxes.xyxy):
+            return []
         candidates = []
         for xyxy, points in zip(pose.boxes.xyxy.tolist(), pose.keypoints.data.tolist()):
             x0, y0, x1, y1 = map(round, xyxy)
             wrists = [(x, y) for x, y, score in points[9:11] if score >= .35]
-            candidates.append(((x0, y0, x1-x0, y1-y0), wrists))
+            candidates.append(((x0, y0, x1-x0, y1-y0), wrists, points[0]))
+        return candidates
+
+    def handheld_phones(self, frame, phones):
+        candidates = self.people(frame)
         # Несколько рамок телефона у одной позы дают одно наблюдение.
         handheld = {}
         for score, (x, y, w, h) in phones:
             center = (x + w / 2, y + h / 2)
-            matches = [person for person, wrists in candidates
+            matches = [person for person, wrists, _ in candidates
                        if any(math.dist(center, wrist) <= max(12, person[2] * .17, max(w, h) * .65) for wrist in wrists)]
             if len(matches) == 1:
                 person = matches[0]
                 handheld[person] = max(score, handheld.get(person, 0.))
         return [("phone_usage", score, person) for person, score in handheld.items()]
+
+
+def holder_heads(box, people):
+    """Расстояние от запястья до края предмета, в масштабе позы человека."""
+    x, y, w, h = box
+    heads = []
+    for (px, py, pw, ph), wrists, (nx, ny, score) in people:
+        # У крупного плана запястье может оказаться ниже дна высокой бутылки.
+        reach = max(6, min(max(.16 * pw, .08 * ph), .23 * ph))
+        if not any(math.hypot(max(x-wx, 0, wx-x-w), max(y-wy, 0, wy-y-h)) <= reach
+                   for wx, wy in wrists):
+            continue
+        # Даже человек с невидимым лицом участвует в проверке неоднозначности.
+        head = None
+        if score >= .5 and px <= nx <= px+pw and py <= ny <= py+ph:
+            radius = round(min(.55 * pw, .55 * ph, max(.21 * ph, 1.3 * (ny-py))))
+            head = (round(nx)-radius, round(ny)-radius, 2*radius, 2*radius)
+        heads.append(head)
+    return heads
 
 
 def overlap(a, b):
@@ -134,6 +166,9 @@ class Monitor:
         if self.stride < 1 or self.buffer < 0.55:
             raise ValueError("Пропуск кадров должен быть положительным, буфер не короче 0,55 с")
         self.face_matcher = face_matcher
+        detector = model if isinstance(model, ClassroomModel) else getattr(model, "objects", None)
+        self.pose_model = detector if isinstance(detector, ClassroomModel) and detector.poses is not None else None
+        self.last_pose_time = -math.inf
         self.events = []
         self.pending = {}
         self.frame_index = 0
@@ -149,10 +184,19 @@ class Monitor:
         state.writer.release()
         state.event.end = round(state.last, 3)
         state.event.confidence = round(state.confidence, 4)
-        if self.face_matcher and state.face_boxes:
-            samples = segment_faces(self.output / state.event.clip, state.face_boxes,
-                                    state.clip_start, self.stride)
-            identity, crop = self.face_matcher.choose(samples)
+        if self.face_matcher and state.face_boxes and not state.ambiguous:
+            held = kind in HAND_OBJECTS
+            boxes = state.face_boxes
+            if held and len(boxes) > 16:
+                # На длинных записях равномерно распределяем проверки по эпизоду.
+                keys = list(boxes)
+                boxes = {keys[i]: boxes[keys[i]] for i in np.linspace(0, len(keys)-1, 16, dtype=int)}
+            samples = segment_faces(self.output / state.event.clip, boxes,
+                                    state.clip_start, self.stride, exact=held)
+            if held:
+                identity, crop = self.face_matcher.choose_holder(samples, state.contact_times)
+            else:
+                identity, crop = self.face_matcher.choose(samples)
             if crop is not None:
                 path = self.output / "faces" / f"event_{state.event.id:04d}.jpg"
                 path.parent.mkdir(exist_ok=True)
@@ -161,11 +205,31 @@ class Monitor:
             state.event.identity = identity
         self.events.append(state.event)
 
+    def record_holders(self, frame, timestamp):
+        if not (self.pose_model and self.face_matcher and self.face_matcher.enrolled):
+            return
+        objects = [s for kind, s in self.pending.values()
+                   if kind in HAND_OBJECTS and s.last == timestamp and not s.ambiguous]
+        if not objects or timestamp - self.last_pose_time < .15:
+            return
+        self.last_pose_time = timestamp
+        # Одна оценка поз на исходном кадре для всех бутылок и еды.
+        with self.pose_model.lock:
+            people = self.pose_model.people(frame)
+        for state in objects:
+            heads = holder_heads(state.box, people)
+            if len(heads) > 1:
+                state.ambiguous = True
+            elif heads and heads[0] is not None:
+                state.face_boxes[self.frame_index] = heads[0]
+                state.contact_times[self.frame_index] = timestamp
+
     def step(self, frame, timestamp, fps):
         with self.lock:
             if self.frame_index % self.stride == 0:
                 self.current = [row for row in self.model.detect(frame, self.confidence) if row[0] in self.enabled]
                 self.observe(self.current, timestamp)
+                self.record_holders(frame, timestamp)
             annotated = frame.copy()
             for kind, confidence, (x, y, w, h) in self.current:
                 cv2.rectangle(annotated, (x, y), (x+w, y+h), (90, 213, 255), 2)
@@ -281,11 +345,35 @@ class FaceMatcher:
             return "Неизвестный", None
         crop, _ = best
         embedding = self.recognizer.feature(crop).copy()
+        return self.identify(embedding), crop
+
+    def identify(self, embedding):
         ranking = sorted(((max(self.recognizer.match(embedding, known, cv2.FaceRecognizerSF_FR_COSINE)
                                for known in embeddings), identity) for identity, embeddings in self.enrolled.items()),
                          reverse=True)
         known = ranking and ranking[0][0] >= .45 and (len(ranking) == 1 or ranking[0][0] - ranking[1][0] >= .08)
-        return ranking[0][1] if known else "Неизвестный", crop
+        return ranking[0][1] if known else "Неизвестный"
+
+    def choose_holder(self, samples, times):
+        """Одно имя на нескольких кадрах контакта, без конкурирующих совпадений."""
+        unknown = "Неизвестный", None
+        if len(times) < 2:
+            return unknown
+        matches = {}
+        for index, frame in samples:
+            item = self.extract(frame)
+            if item is None:
+                continue
+            crop, embedding, quality = item
+            name = self.identify(embedding)
+            if name != "Неизвестный":
+                matches.setdefault(name, []).append((times[index], quality, crop))
+        if len(matches) != 1:
+            return unknown
+        name, hits = next(iter(matches.items()))
+        if hits[-1][0] - hits[0][0] + 1e-9 < .3:
+            return unknown
+        return name, max(hits, key=lambda hit: hit[1])[2]
 
 
 def report(rows, output, source=None):
