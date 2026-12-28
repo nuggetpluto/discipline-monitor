@@ -1,54 +1,58 @@
-"""Детектор для встроенного ролика. Экспорт YOLO26n с фиксированным входом 288 × 416."""
-
+"""Два экспорта YOLO26n для CPU. Привязка телефона к кисти общая с локальным режимом."""
 import ast
 from pathlib import Path
+from threading import RLock
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 import onnxruntime as ort
 
+from modules.pipeline import ClassroomModel
 
-class DemoDetector:
-    def __init__(self):
+
+class Network:
+    def __init__(self, filename):
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
         options.inter_op_num_threads = 1
-        self.session = ort.InferenceSession(
-            str(Path(__file__).with_name("violations_detector.onnx")),
-            sess_options=options, providers=["CPUExecutionProvider"]
-        )
+        self.session = ort.InferenceSession(str(Path(__file__).with_name(filename)),
+            sess_options=options, providers=["CPUExecutionProvider"])
         self.input = self.session.get_inputs()[0]
         self.names = ast.literal_eval(self.session.get_modelmeta().custom_metadata_map["names"])
 
-    def detect(self, frame, confidence):
-        # Сохраняем пропорции и добавляем поля, как при локальном вызове YOLO.
+    def predict(self, frame, conf, imgsz=416, verbose=False):
         h, w = frame.shape[:2]
         _, _, height, width = self.input.shape
         gain = min(width / w, height / h)
-        nw, nh = round(w * gain), round(h * gain)
+        nw, nh = max(1, round(w * gain)), max(1, round(h * gain))
         left, top = (width - nw) // 2, (height - nh) // 2
         canvas = np.full((height, width, 3), 114, dtype=np.uint8)
         canvas[top:top + nh, left:left + nw] = cv2.resize(frame, (nw, nh))
         tensor = cv2.dnn.blobFromImage(canvas, swapRB=True) / 255.0
-        predictions = self.session.run(None, {self.input.name: tensor})[0][0].T
-        # Первые четыре числа — центр и размер рамки. Затем идут оценки классов.
-        labels = predictions[:, 4:].argmax(axis=1)
-        scores = predictions[:, 4:].max(axis=1)
-        mask = scores > confidence
-        if not mask.any():
-            return []
-        boxes = predictions[mask, :4].copy()
+        pred = self.session.run(None, {self.input.name: tensor})[0][0].T
+        classes = pred[:, 4:4+len(self.names)]
+        labels = classes.argmax(axis=1)
+        scores = classes.max(axis=1)
+        valid = scores > conf
+        boxes, scores, labels = pred[valid, :4].copy(), scores[valid], labels[valid]
         boxes[:, :2] -= boxes[:, 2:] / 2
-        scores, labels = scores[mask], labels[mask]
-        # В демо есть только еда. Перекрывающиеся рамки подавляем с тем же IoU, что в app.py.
-        indices = cv2.dnn.NMSBoxesBatched(boxes.tolist(), scores.tolist(), labels.tolist(),
-                                          float(confidence), 0.5)
-        result = []
-        for i in indices:
-            if self.names[int(labels[i])] != "food":
-                continue
-            x, y, bw, bh = boxes[i]
-            x0, x1 = np.clip(np.rint((np.array([x, x + bw]) - left) / gain), 0, w).astype(int)
-            y0, y1 = np.clip(np.rint((np.array([y, y + bh]) - top) / gain), 0, h).astype(int)
-            result.append(("food", float(scores[i]), (int(x0), int(y0), int(x1 - x0), int(y1 - y0))))
-        return result
+        keep = list(cv2.dnn.NMSBoxesBatched(boxes.tolist(), scores.tolist(), labels.tolist(),
+                                            float(conf), .5)) if len(scores) else []
+        xyxy = boxes[keep].copy()
+        xyxy[:, 2:] += xyxy[:, :2]
+        xyxy = np.clip((xyxy - [left, top, left, top]) / gain, 0, [w, h, w, h])
+        result = SimpleNamespace(names=self.names, boxes=SimpleNamespace(
+            xyxy=xyxy, cls=labels[keep], conf=scores[keep]))
+        if pred.shape[1] == 56:
+            pts = pred[valid, 5:][keep].reshape(-1, 17, 3).copy()
+            pts[:, :, :2] = (pts[:, :, :2] - [left, top]) / gain
+            result.keypoints = SimpleNamespace(data=pts)
+        return [result]
+
+
+class DemoDetector(ClassroomModel):
+    def __init__(self):
+        self.objects = Network("violations_detector.onnx")
+        self.poses = Network("yolo26n-pose.onnx")
+        self.lock = RLock()
