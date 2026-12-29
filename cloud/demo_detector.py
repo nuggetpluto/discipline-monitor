@@ -1,4 +1,4 @@
-"""Два экспорта YOLO26n для CPU. Привязка телефона к кисти общая с локальным режимом."""
+"""Три сети YOLO26n для CPU с общей логикой для файла и веб-камеры."""
 import ast
 from pathlib import Path
 from threading import RLock
@@ -16,12 +16,12 @@ class Network:
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
         options.inter_op_num_threads = 1
-        self.session = ort.InferenceSession(str(Path(__file__).with_name(filename)),
+        self.session = ort.InferenceSession(str(Path(__file__).parent / filename),
             sess_options=options, providers=["CPUExecutionProvider"])
         self.input = self.session.get_inputs()[0]
         self.names = ast.literal_eval(self.session.get_modelmeta().custom_metadata_map["names"])
 
-    def predict(self, frame, conf, imgsz=416, verbose=False):
+    def predict(self, frame, conf, imgsz=416, verbose=False, rect=False):
         h, w = frame.shape[:2]
         _, _, height, width = self.input.shape
         gain = min(width / w, height / h)
@@ -54,5 +54,6 @@ class Network:
 class DemoDetector(ClassroomModel):
     def __init__(self):
         self.objects = Network("violations_detector.onnx")
+        self.items = Network("items.onnx")
         self.poses = Network("yolo26n-pose.onnx")
         self.lock = RLock()
