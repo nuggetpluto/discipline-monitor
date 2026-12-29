@@ -171,14 +171,16 @@ def select_clip(key, event_id):
     st.session_state[key] = event_id
 
 
-def journal(rows, output=None):
+def journal(rows, output=None, *, recording=False):
     st.subheader("Журнал событий")
+    total_label = "Завершено" if recording else "События"
     if not rows:
-        st.metric("События", 0)
-        st.caption("Обнаружений нужной длительности пока нет." if output is None else "Событий не обнаружено.")
+        st.metric(total_label, 0)
+        if not recording:
+            st.caption("Обнаружений нужной длительности пока нет." if output is None else "Событий не обнаружено.")
         return
     total, known, unknown = st.columns(3)
-    total.metric("События", len(rows))
+    total.metric(total_label, len(rows))
     named_count = sum(r["identity"] != "Неизвестный" for r in rows)
     known.metric("С именем", named_count)
     unknown.metric("Без имени", len(rows) - named_count)
@@ -188,6 +190,8 @@ def journal(rows, output=None):
                           "Участник": r["identity"]} for r in rows])
     if output is None:
         st.dataframe(data, hide_index=True, width="stretch")
+        if recording:
+            return
     else:
         # Кнопка в строке и список над плеером управляют одним и тем же выбором.
         key = f"pick_{output.name}"
@@ -273,6 +277,8 @@ st.markdown("""
 [data-testid="stMetric"] {background: #fff; padding: .5rem 1rem; border: 1px solid #dbe5e8; border-radius: .65rem;}
 [data-testid="stMetricValue"] {color: #0d6559; font-size: 1.65rem;}
 [data-testid="stVideo"] video, [data-testid="stImage"] img {border-radius: .65rem;}
+.st-key-camera_feed [data-stale="true"] {opacity: 1 !important; transition: none !important;}
+body:has(.st-key-camera_running) [data-testid="stStatusWidget"]:has([data-testid="stStatusWidgetRunningIcon"]) {visibility: hidden;}
 h1 {letter-spacing: -.035em; font-size: 2rem;}
 </style>
 """, unsafe_allow_html=True)
@@ -448,6 +454,8 @@ if missing and not CLOUD:
     st.stop()
 
 view, stats = monitor_tab.columns([1.13, 1], gap="medium")
+notice_slot = stats.empty()
+stats_slot = stats.empty()
 with view:
     if live:
         st.subheader("Веб-камера")
@@ -471,14 +479,27 @@ with view:
             if CLOUD:
                 if "transfer" not in st.session_state:
                     st.session_state.transfer = browser_camera.Transfer()
-                transfer = st.session_state.transfer
-                packet = st.session_state.get(browser_camera.KEY, {}).get("packet")
-                camera = transfer.receive(packet, camera, factory)
-                st.session_state.camera = camera
-                if locked != bool(camera and not camera.closed):
-                    st.rerun()
-                transfer.render(camera, register, DEMO)
-                if camera and transfer.test:
+
+                @st.fragment
+                def camera_feed():
+                    # Один и тот же компонент на протяжении сеанса. Только START и STOP
+                    # меняют доступность настроек и требуют обновить всю страницу.
+                    transfer = st.session_state.transfer
+                    current = st.session_state.camera
+                    previous_count = len(current.monitor.events) if current else 0
+                    packet = st.session_state.get(browser_camera.KEY, {}).get("packet")
+                    current = transfer.receive(packet, current, factory)
+                    st.session_state.camera = current
+                    if locked != bool(current and not current.closed):
+                        st.rerun()
+                    transfer.render(current, register, DEMO)
+                    if current and not current.closed and len(current.monitor.events) != previous_count:
+                        with stats_slot.container():
+                            journal(current.monitor.snapshot(), recording=True)
+
+                with st.container(key="camera_feed"):
+                    camera_feed()
+                if camera and st.session_state.transfer.test:
                     st.caption("Проверка передачи на примере с едой. Камера не включалась.")
             else:
                 context = webrtc_streamer(key="classroom-camera", mode=WebRtcMode.SENDRECV,
@@ -551,8 +572,6 @@ with view:
 
 
 frame_slot = view.empty()
-notice_slot = stats.empty()
-stats_slot = stats.empty()
 
 
 @st.fragment(run_every=.65 if running or (not CLOUD and live and camera and not camera.closed) else None)
@@ -561,7 +580,11 @@ def results():
     if live and camera is not None:
         rows, output, finished = camera.monitor.snapshot(), camera.output, camera.closed
         with notice_slot.container():
-            if not finished:
+            if CLOUD and not finished:
+                with st.container(key="camera_running"):
+                    st.caption("Жёлтая рамка — обнаружение. Красная — событие достигло нужной длительности.")
+                    st.caption("Завершённые события попадут в журнал. После STOP можно посмотреть клипы.")
+            elif not finished:
                 if camera.enrollment:
                     st.write(camera.enrollment)
                 if "closed_eyes" in camera.monitor.enabled:
@@ -569,7 +592,7 @@ def results():
                     st.caption(f"Глаза · левый {obs[0]:.2f} · правый {obs[1]:.2f} · порог {camera.threshold:.2f}"
                                if obs else "Для оценки глаз нужно одно хорошо видимое лицо.")
                 st.caption("Запись появится в журнале после окончания события и буфера.")
-            if "closed_eyes" in camera.monitor.enabled:
+            if (finished or not CLOUD) and "closed_eyes" in camera.monitor.enabled:
                 duration = f"{camera.monitor.longest_closed:.2f}".replace(".", ",")
                 st.caption(f"Самое долгое закрытие глаз по детектору — {duration} с. Для записи нужно 3 с подряд.")
     elif not live and job is not None:
@@ -586,7 +609,7 @@ def results():
                 st.image(frame, channels="BGR", width="stretch")
     if not finished:
         with stats_slot.container():
-            journal(rows)
+            journal(rows, recording=bool(CLOUD and live and camera and not camera.closed))
 
 results()
 if not running:
