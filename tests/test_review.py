@@ -22,6 +22,9 @@ class CameraTest(unittest.TestCase):
     def test_phone_threshold_only_for_camera(self):
         model = LiveModel(None, None)
         box = (10, 5, 40, 100)
+        self.assertEqual(model.filter_phones([(.59, box)], []), [])
+        self.assertEqual(model.filter_phones([(.60, box)], []), [(.60, box)])
+        model.phone_threshold = .75
         self.assertEqual(model.filter_phones([(.69, box)], []), [])
         self.assertEqual(model.filter_phones([(.75, box)], []), [(.75, box)])
         model.phone_threshold = .60
