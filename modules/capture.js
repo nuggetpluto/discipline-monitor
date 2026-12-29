@@ -1,24 +1,65 @@
-// Один запрос в пути. Следующие кадры ждут подтверждения с сервера.
+// Видео идёт напрямую с камеры. Сервер возвращает только координаты и состояние события.
 export default function render({parentElement: root, data, setStateValue}) {
   const find = s => root.querySelector(s);
   const video = find("video"), preview = find("#preview"), go = find("#go");
   const sample = find("#sample"), face = find("#face"), status = find("#status");
+  const eyes = find("#eyes");
   const overlay = find("canvas").getContext("2d");
   let s = root.captureState;
   if (!s) {
     const canvas = document.createElement("canvas");
     canvas.width = 640;
     canvas.height = 360;
-    s = root.captureState = {canvas, queue: [], sample: "", phase:"idle"};
+    s = root.captureState = {canvas, queue: [], sample: "", phase:"idle", boxes:new Map()};
   }
   s.send = setStateValue;
   s.data = data;
   if (data.sample) s.sample = data.sample;
   const message = text => {status.textContent = text};
+  // Сглаживание только для экрана. Ни один промежуточный кадр не попадает в детектор.
+  function draw(now) {
+    s.animation = null;
+    overlay.clearRect(0,0,640,360);
+    if (s.phase !== "live") return;
+    overlay.lineWidth = 3;
+    overlay.font = "600 16px sans-serif";
+    for (const [id, box] of s.boxes) {
+      if (now >= box.until) {
+        s.boxes.delete(id);
+        continue;
+      }
+      const step = Math.min(1, Math.max(0, (now - box.seen) / 85));
+      box.position = box.from.map((v,i) => v + (box.to[i] - v) * step);
+      const [x,y,w,h] = box.position;
+      const width = overlay.measureText(box.label).width + 14;
+      const left = Math.max(0, Math.min(640-width, x));
+      const top = y >= 25 ? y-25 : y;
+      overlay.strokeStyle = overlay.fillStyle = box.confirmed ? "#bf243a" : "#ffda54";
+      overlay.strokeRect(x,y,w,h);
+      overlay.fillRect(left,top,width,25);
+      overlay.fillStyle = box.confirmed ? "white" : "#152529";
+      overlay.fillText(box.label,left+7,top+18);
+    }
+    if (s.boxes.size) s.animation = requestAnimationFrame(draw);
+  }
+  function updateBoxes(boxes) {
+    const now = performance.now();
+    boxes.forEach(([name,score,x,y,w,h,confirmed,id], i) => {
+      const key = id ?? name + i;
+      const old = s.boxes.get(key);
+      const to = [x,y,w,h];
+      const from = old && now < old.until ? old.position : to;
+      const label = name + " · " + Math.round(score*100) + "%" + (confirmed ? " · Событие" : "");
+      s.boxes.set(key, {from, to, position:from, label, confirmed, seen:now, until:now+650});
+    });
+    if (s.boxes.size && s.animation == null) s.animation = requestAnimationFrame(draw);
+  }
   function release() {
     clearInterval(s.timer);
     clearInterval(s.paint);
-    clearTimeout(s.timeout);
+    if (s.animation != null) cancelAnimationFrame(s.animation);
+    s.animation = null;
+    s.boxes.clear();
     if (s.stream) s.stream.getTracks().forEach(t => t.stop());
     s.stream = null;
     video.srcObject = null;
@@ -32,8 +73,13 @@ export default function render({parentElement: root, data, setStateValue}) {
     go.classList.toggle("stop", !idle);
     face.hidden = !s.data.register || s.test || s.phase !== "live";
     sample.hidden = !idle || !s.sample;
+    if (eyes) {
+      eyes.hidden = s.phase !== "live" || !s.data.eyes;
+      if (!eyes.hidden) find("#readings").textContent = s.data.eyes;
+    }
   }
   function reset(text) {
+    clearTimeout(s.timeout);
     release();
     s.queue = [];
     s.phase = "idle";
@@ -44,9 +90,10 @@ export default function render({parentElement: root, data, setStateValue}) {
   }
   function flush() {
     if (s.busy || !s.session || s.phase === "idle") return;
-    if (s.phase !== "closing" && s.queue.length < (s.seq ? 3 : 1)) return;
-    const frames = s.queue.splice(0,8);
-    const done = s.phase === "closing" && !frames.length;
+    if (s.phase !== "closing" && !s.queue.length) return;
+    const frames = s.queue.splice(0);
+    const done = s.phase === "closing";
+    if (frames.length) s.lastCapture = frames.at(-1)[0];
     s.busy = true;
     s.sentStop = done;
     const packet = {session:s.session, seq:++s.seq, test:s.test, frames, done};
@@ -79,7 +126,12 @@ export default function render({parentElement: root, data, setStateValue}) {
     ctx.fillStyle = "black";
     ctx.fillRect(0,0,640,360);
     ctx.drawImage(video,(640-w)/2,(360-h)/2,w,h);
-    if (s.queue.length >= 12) {s.queue.shift(); s.dropped++}
+    // В медленной сети полезнее показывать свежие кадры. Не теряем запрос образца.
+    if (s.queue.length >= 2) {
+      const skipped = s.queue.shift();
+      if (skipped[2]) s.queue[0][2] = true;
+      s.dropped++;
+    }
     s.queue.push([ms,s.canvas.toDataURL("image/jpeg",.79).split(",")[1],s.enroll]);
     s.enroll = false;
     flush();
@@ -140,18 +192,9 @@ export default function render({parentElement: root, data, setStateValue}) {
       const result=label+" · обработано кадров "+data.count+(s.dropped?" · пропущено "+s.dropped:"");
       if (s.sentStop) reset(result+" · готово");
       else {
-        if (s.phase === "live") message(result);
-        overlay.clearRect(0,0,640,360);
-        overlay.strokeStyle="#ffda54";
-        overlay.lineWidth=2;
-        overlay.font="600 15px sans-serif";
-        for(const [name,score,x,y,w,h] of data.boxes) {
-          const label=name+" "+score.toFixed(2), top=Math.max(0,y-23);
-          overlay.strokeRect(x,y,w,h);
-          overlay.fillStyle="#ffda54";
-          overlay.fillRect(x,top,overlay.measureText(label).width+10,23);
-          overlay.fillStyle="#152529";
-          overlay.fillText(label,x+5,top+17);
+        if (s.phase === "live") {
+          message(data.enrollment || result);
+          if (performance.now()-s.start-s.lastCapture < 1500) updateBoxes(data.boxes);
         }
         queueMicrotask(flush);
       }

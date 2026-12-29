@@ -39,6 +39,30 @@ def decode_image(text):
         return cv2.cvtColor(np.asarray(pic.convert("RGB")), cv2.COLOR_RGB2BGR)
 
 
+def preview_boxes(monitor, timestamp, previous_phones):
+    """Показываем только свежие обнаружения, без треков, дописывающих буфер."""
+    scores = {(kind, tuple(box)): score for kind, score, box in monitor.current}
+    boxes = []
+    phones = set()
+    for track_id, (kind, state) in monitor.pending.items():
+        if state.last != timestamp:
+            continue
+        # Отдельный отблеск или этикетка могут дать ложную рамку телефона.
+        if kind == "phone_usage":
+            phones.add(track_id)
+            if track_id not in previous_phones and state.event is None:
+                continue
+        # Не вспыхивать рамкой при обычном моргании. Таймер самого события ведёт Monitor.
+        if kind == "closed_eyes" and state.last - state.start < .4:
+            continue
+        score = scores.get((kind, tuple(state.box)))
+        if score is not None:
+            title = "Телефон" if kind == "phone_usage" else KINDS[kind]
+            boxes.append([title, round(float(score), 2), *map(int, state.box),
+                          state.event is not None, track_id])
+    return boxes, phones
+
+
 class Transfer:
     """Один неподтверждённый пакет на сеанс. Повторы не создают событий."""
     def __init__(self):
@@ -47,6 +71,7 @@ class Transfer:
         self.last_ms = -1
         self.test = False
         self.error = False
+        self.boxes, self.phones = [], set()
 
     def receive(self, packet, camera, factory):
         if not packet:
@@ -62,6 +87,7 @@ class Transfer:
                     camera.finish(TEST_SOURCE if self.test else None)
                 self.session, self.seq, self.last_ms = token, 0, -1
                 self.test, self.error = bool(packet.get("test")), False
+                self.boxes, self.phones = [], set()
                 camera = factory()
             if seq <= self.seq or self.error or not camera or camera.closed:
                 return camera
@@ -77,6 +103,7 @@ class Transfer:
                 if enroll and not self.test:
                     camera.enroll()
                 camera.accept_image(frame, ms / 1000, FPS)
+                self.boxes, self.phones = preview_boxes(camera.monitor, ms / 1000, self.phones)
                 self.last_ms = ms
             self.seq = seq
             if packet.get("done"):
@@ -89,14 +116,17 @@ class Transfer:
         return camera
 
     def render(self, camera, register, demo):
-        boxes = []
-        if camera and not camera.closed:
-            for kind, score, box in camera.monitor.current:
-                boxes.append([KINDS[kind], round(float(score), 2), *map(int, box)])
-        data = dict(session=self.session, seq=self.seq, error=self.error, boxes=boxes,
+        active = bool(camera and not camera.closed)
+        eyes = ""
+        if active and not self.test and "closed_eyes" in camera.monitor.enabled:
+            obs = camera.measurement
+            eyes = (f"Левый глаз {obs[0]:.2f} · правый {obs[1]:.2f} · порог {camera.threshold:.2f}"
+                    if obs else "Для оценки глаз нужно одно хорошо видимое лицо.")
+            eyes += f" Максимум закрытия — {camera.monitor.longest_closed:.2f} с из требуемых 3 с."
+        data = dict(session=self.session, seq=self.seq, error=self.error, boxes=self.boxes if active else [],
                     count=camera.monitor.frame_index if camera else 0,
-                    active=bool(camera and not camera.closed),
-                    register=register, fps=FPS, sample=test_picture(demo) if not camera or camera.closed else "")
+                    enrollment=camera.enrollment if camera and register else "",
+                    active=active, eyes=eyes, register=register, fps=FPS, sample="" if active else test_picture(demo))
         capture(data=data, key=KEY, on_packet_change=lambda: None)
 
 
@@ -114,6 +144,7 @@ capture = st.components.v2.component(
       <button id="face" hidden>Запомнить лицо</button>
     </div>
     <div id="status" role="status"></div>
+    <details id="eyes" hidden><summary>Показания детектора глаз</summary><div id="readings"></div></details>
     """,
     css="""
     #preview {position:relative;background:#152529;border-radius:12px;overflow:hidden;aspect-ratio:16/9;margin-bottom:12px}
@@ -124,7 +155,8 @@ capture = st.components.v2.component(
     button:hover {border-color:#127368}
     #go {background:#127368;color:white;border:1px solid transparent;min-width:100px}
     #go.stop {background:#b23838}
-    #status {font-size:14px;line-height:1.55;margin-top:8px}
+    #status, #eyes {font-size:14px;line-height:1.55;margin-top:8px;font-variant-numeric:tabular-nums}
+    #eyes summary {cursor:pointer}
     button:disabled {opacity:.55;cursor:default}
     """
 )
