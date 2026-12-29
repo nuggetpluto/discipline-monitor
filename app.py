@@ -1,6 +1,8 @@
 import logging
 import os
+import sys
 from contextlib import closing
+from importlib import import_module, reload
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,9 +22,9 @@ from modules.review import playback, read_log, safe_file
 from modules.pipeline import default_detector, ClassroomModel, KINDS, report, run
 
 CLOUD = globals().get("PUBLIC_APP", False)
+BROWSER_CAMERA = CLOUD or os.getenv("DISCIPLINE_BROWSER_CAMERA") == "1"
 if CLOUD:
     from cloud import inputs
-    from modules import browser_camera
 
 ROOT = Path(__file__).resolve().parent
 MODELS = Path(os.environ.get("DISCIPLINE_MODELS") or ROOT / "models").expanduser().resolve()
@@ -49,6 +51,14 @@ FILE = "Видео из файла"
 URL = "Видео по ссылке" if CLOUD else "Видеопоток по URL"
 DEMO_NAME = "Демонстрация"
 WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+@st.cache_resource(show_spinner=False)
+def browser_module(revision):
+    # Streamlit Cloud обновляет app.py, но может оставить в памяти прежний
+    # компонент с JS. Перерегистрируем его один раз при изменении любого файла.
+    name = "modules.browser_camera"
+    return reload(sys.modules[name]) if name in sys.modules else import_module(name)
 
 
 @st.cache_resource(show_spinner=False)
@@ -294,7 +304,7 @@ examples = list(archives) + ([SAMPLE] if CONTROL and CONTROL.is_file() else []) 
 with st.sidebar:
     st.header("Источник видео")
     sources = ["Примеры" if len(examples) > 1 else DEMO_NAME, CAMERA, FILE, URL]
-    source_kind = st.radio("Источник", sources, disabled=running or bool(CLOUD and camera and not camera.closed), label_visibility="collapsed")
+    source_kind = st.radio("Источник", sources, disabled=running or bool(BROWSER_CAMERA and camera and not camera.closed), label_visibility="collapsed")
     if source_kind == "Примеры":
         source_kind = st.selectbox("Запись", examples, disabled=running, label_visibility="collapsed")
     st.divider()
@@ -474,10 +484,14 @@ with view:
                 matcher = build_matcher(face_models, directory, references, register)
                 return LiveProcessor(prepared, settings, matcher,
                                      TASK if eye_mode else None, eye_threshold, phone_threshold,
-                                     face_confidence=.75 if CLOUD else .5)
+                                     face_confidence=.75 if BROWSER_CAMERA else .5)
 
-            if CLOUD:
-                if "transfer" not in st.session_state:
+            if BROWSER_CAMERA:
+                revision = tuple((ROOT / "modules" / name).stat().st_mtime_ns
+                                 for name in ("browser_camera.py", "capture.js"))
+                browser_camera = browser_module(revision)
+                if "transfer" not in st.session_state or (
+                        not locked and not isinstance(st.session_state.transfer, browser_camera.Transfer)):
                     st.session_state.transfer = browser_camera.Transfer()
 
                 @st.fragment
@@ -574,13 +588,13 @@ with view:
 frame_slot = view.empty()
 
 
-@st.fragment(run_every=.65 if running or (not CLOUD and live and camera and not camera.closed) else None)
+@st.fragment(run_every=.65 if running or (not BROWSER_CAMERA and live and camera and not camera.closed) else None)
 def results():
     rows, output, finished = [], None, False
     if live and camera is not None:
         rows, output, finished = camera.monitor.snapshot(), camera.output, camera.closed
         with notice_slot.container():
-            if CLOUD and not finished:
+            if BROWSER_CAMERA and not finished:
                 with st.container(key="camera_running"):
                     st.caption("Жёлтая рамка — обнаружение. Красная — событие достигло нужной длительности.")
                     st.caption("Завершённые события попадут в журнал. После STOP можно посмотреть клипы.")
@@ -592,7 +606,7 @@ def results():
                     st.caption(f"Глаза · левый {obs[0]:.2f} · правый {obs[1]:.2f} · порог {camera.threshold:.2f}"
                                if obs else "Для оценки глаз нужно одно хорошо видимое лицо.")
                 st.caption("Запись появится в журнале после окончания события и буфера.")
-            if (finished or not CLOUD) and "closed_eyes" in camera.monitor.enabled:
+            if (finished or not BROWSER_CAMERA) and "closed_eyes" in camera.monitor.enabled:
                 duration = f"{camera.monitor.longest_closed:.2f}".replace(".", ",")
                 st.caption(f"Самое долгое закрытие глаз по детектору — {duration} с. Для записи нужно 3 с подряд.")
     elif not live and job is not None:
@@ -609,7 +623,7 @@ def results():
                 st.image(frame, channels="BGR", width="stretch")
     if not finished:
         with stats_slot.container():
-            journal(rows, recording=bool(CLOUD and live and camera and not camera.closed))
+            journal(rows, recording=bool(BROWSER_CAMERA and live and camera and not camera.closed))
 
 results()
 if not running:
