@@ -12,7 +12,7 @@ def add_sample(samples, alias, data, models):
     alias = " ".join(alias.split())
     if (not 1 <= len(alias) <= 32 or not alias[0].isalnum()
             or any(not (c.isalnum() or c in " ._-") for c in alias)
-            or alias.casefold() in {"неизвестный", "участник-1"}):
+            or alias.casefold() in {"неизвестный", "unknown", "участник-1"}):
         raise ValueError("Введите другой псевдоним. Начните с буквы или цифры.")
     if any(key.casefold() == alias.casefold() for key in samples):
         raise ValueError("Такое имя уже есть. Сначала удалите старый образец.")

@@ -9,7 +9,7 @@ import cv2
 from streamlit_webrtc import VideoProcessorBase
 
 from .observations import CAMERA_PHONE_MIN, EyeDetector, LiveModel, LiveMonitor, RATE, fit_frame
-from .pipeline import Monitor, report
+from .pipeline import report
 
 
 class LiveProcessor(VideoProcessorBase):
@@ -28,14 +28,11 @@ class LiveProcessor(VideoProcessorBase):
         self.measurement = None
         self.threshold = threshold
         self.eyes = EyeDetector(task, face_confidence) if task else None
-        if self.eyes:
-            model = LiveModel(model, self.eyes)
-            model.camera = True
-            model.eye_threshold = threshold
-            model.phone_threshold = max(settings[0], phone_threshold)
-            self.monitor = LiveMonitor(model, self.output, *settings, face_matcher=matcher)
-        else:
-            self.monitor = Monitor(model, self.output, *settings, face_matcher=matcher)
+        model = LiveModel(model, self.eyes)
+        model.camera = True
+        model.eye_threshold = threshold
+        model.phone_threshold = max(settings[0], phone_threshold)
+        self.monitor = LiveMonitor(model, self.output, *settings, face_matcher=matcher)
 
     def enroll(self):
         with self.guard:
@@ -93,7 +90,7 @@ class LiveProcessor(VideoProcessorBase):
             self.closed = True
             try:
                 note = source or "Веб-камера Streamlit. Видеофрагменты сохранены в segments/."
-                if self.eyes and "phone_usage" in self.monitor.enabled:
+                if "phone_usage" in self.monitor.enabled:
                     note += f" Порог для телефона {self.monitor.model.phone_threshold:.2f}, минимум 2 с."
                 if self.eyes and "closed_eyes" in self.monitor.enabled:
                     note += f" Порог для обоих глаз {self.threshold:.2f}, минимум 3 с подряд."

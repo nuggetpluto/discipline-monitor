@@ -9,9 +9,11 @@ from threading import RLock
 import cv2
 import numpy as np
 
+from .items import BASE_SIZE, ITEM_SIZE, Pose, predict, tilted_bottles
+
 KINDS = {
     "sleeping": "Поза сна",
-    "phone_usage": "Телефон в руках",
+    "phone_usage": "Телефон в руке или у уха",
     "bottle": "Бутылка",
     "food": "Еда",
 }
@@ -76,65 +78,102 @@ def segment_faces(path, boxes, clip_start, stride, *, exact=False):
         reader.release()
 
 
+def default_detector(models, *, cloud=False):
+    """На сайте и на Mac по умолчанию используем одинаковую подготовку кадров."""
+    from importlib.util import find_spec
+
+    assets = Path(__file__).resolve().parents[1] / "cloud"
+    names = ("violations_detector.onnx", "yolo26n-pose.onnx", "items.onnx")
+    if cloud or (find_spec("onnxruntime") and all((assets / n).is_file() for n in names)):
+        from cloud.demo_detector import DemoDetector
+        return DemoDetector()
+    import torch
+    torch.set_num_threads(min(3, torch.get_num_threads()))
+    return ClassroomModel(models / "violations_detector.pt", models / "yolo26n-pose.pt")
+
+
 class ClassroomModel:
     def __init__(self, objects, poses=None):
         from ultralytics import YOLO
 
         self.objects = YOLO(objects)
+        items = Path(objects).with_name("items.pt")
+        self.items = YOLO(items) if items.is_file() else None
         self.poses = YOLO(poses) if poses is not None else None
         self.lock = RLock()
 
-    def detect(self, frame, confidence, *, phone_filter=None):
+    def detect(self, frame, confidence, *, phone_filter=None, close_bottles=None):
         with self.lock:
-            result = self.objects.predict(frame, conf=confidence, imgsz=416, verbose=False)[0]
-            detections = []
-            phones = []
-            for xyxy, label, score in zip(result.boxes.xyxy.tolist(), result.boxes.cls.tolist(), result.boxes.conf.tolist()):
-                x, y, right, bottom = map(round, xyxy)
-                kind = result.names[int(label)]
-                box = (x, y, right - x, bottom - y)
+            rows = list(predict(self.objects, frame, confidence))
+            extra = getattr(self, "items", None)
+            detailed = list(predict(extra, frame, confidence, size=ITEM_SIZE)) if extra else []
+            # Оригинальная сеть нужна для позы сна и предметов крупным планом.
+            # Новая сеть различает десять видов еды и помогает на сложных ракурсах.
+            has_person = any(k == "person" for k, _, _ in detailed)
+            needs_pose = has_person or any(k == "cell phone" for k, _, _ in rows+detailed)
+            poses = self.poses_in(frame) if needs_pose and self.poses is not None else []
+            if extra:
+                food_seen = any(k == "food" for k, _, _ in detailed)
+                rows = [(k,s,b) for k,s,b in rows
+                        if (k != "food" or (not food_seen and (not poses or s >= .6)))
+                        and (k != "bottle" or s >= .55)]
+                rows.extend(row for row in detailed if row[0] != "person")
+                close = []
+                if len(poses) == 1 and not any(k == "bottle" and s >= .6 for k,s,_ in rows):
+                    close.extend(tilted_bottles(self.objects, frame, confidence, poses[0]))
+                for person in sorted(poses, key=lambda p: -p.box[3])[:2]:
+                    rows.extend(person.head_phones(self.objects, frame, confidence))
+                    close.extend(person.hand_items(self.objects, extra, frame, confidence))
+                rows.extend(close)
+                if close_bottles is not None:
+                    close_bottles.update(b for k, _, b in close if k == "bottle")
+            detections, phones = [], []
+            for kind, score, box in sorted(rows, key=lambda row: -row[1]):
                 if kind == "cell phone":
                     phones.append((score, box))
-                elif kind in KINDS:
+                elif kind in KINDS and not any(k == kind and overlap(b, box) > .4 for k, _, b in detections):
                     detections.append((kind, score, box))
             if phone_filter is not None:
                 phones = phone_filter(phones, detections)
-            if phones and self.poses is not None:
-                detections.extend(self.handheld_phones(frame, phones))
+            if phones and poses:
+                detections.extend(self.handheld_phones(frame, phones, poses))
             return detections
 
-    def people(self, frame):
-        pose = self.poses.predict(frame, conf=.25, imgsz=416, verbose=False)[0]
-        if not len(pose.boxes.xyxy):
+    def poses_in(self, frame):
+        result = self.poses.predict(frame, conf=.25, imgsz=BASE_SIZE, rect=False, verbose=False)[0]
+        if not len(result.boxes.xyxy):
             return []
-        candidates = []
-        for xyxy, points in zip(pose.boxes.xyxy.tolist(), pose.keypoints.data.tolist()):
-            x0, y0, x1, y1 = map(round, xyxy)
-            wrists = [(x, y) for x, y, score in points[9:11] if score >= .35]
-            candidates.append(((x0, y0, x1-x0, y1-y0), wrists, points[0]))
-        return candidates
+        return [Pose.from_points(box, points) for box, points in
+                zip(result.boxes.xyxy.tolist(), result.keypoints.data.tolist())]
 
-    def handheld_phones(self, frame, phones):
-        candidates = self.people(frame)
-        # Несколько рамок телефона у одной позы дают одно наблюдение.
+    def people(self, frame):
+        return [(p.box, p.wrists, p.nose) for p in self.poses_in(frame)]
+
+    def handheld_phones(self, frame, phones, poses=None):
+        poses = self.poses_in(frame) if poses is None else poses
         handheld = {}
-        for score, (x, y, w, h) in phones:
-            center = (x + w / 2, y + h / 2)
-            matches = [person for person, wrists, _ in candidates
-                       if any(math.dist(center, wrist) <= max(12, person[2] * .17, max(w, h) * .65) for wrist in wrists)]
+        for score, box in phones:
+            matches = [p.box for p in poses if p.holds_phone(box)]
             if len(matches) == 1:
                 person = matches[0]
                 handheld[person] = max(score, handheld.get(person, 0.))
         return [("phone_usage", score, person) for person, score in handheld.items()]
 
 
-def holder_heads(box, people):
+def holder_heads(box, people, kind=None):
     """Расстояние от запястья до края предмета, в масштабе позы человека."""
     x, y, w, h = box
     heads = []
     for (px, py, pw, ph), wrists, (nx, ny, score) in people:
         # У крупного плана запястье может оказаться ниже дна высокой бутылки.
         reach = max(6, min(max(.16 * pw, .08 * ph), .23 * ph))
+        if kind == "food":
+            # Еда на столе часто оказывается под кистями сразу нескольких людей.
+            # Не назначаем имя большому блюду и руке, проходящей над продуктом.
+            if w > .72*pw and w > 1.4*h:
+                continue
+            reach = min(reach, .08*ph)
+            wrists = [(u, v) for u, v in wrists if v >= y+.22*h]
         if not any(math.hypot(max(x-wx, 0, wx-x-w), max(y-wy, 0, wy-y-h)) <= reach
                    for wx, wy in wrists):
             continue
@@ -208,7 +247,7 @@ class Monitor:
     def record_holders(self, frame, timestamp):
         if not (self.pose_model and self.face_matcher and self.face_matcher.enrolled):
             return
-        objects = [s for kind, s in self.pending.values()
+        objects = [(kind, s) for kind, s in self.pending.values()
                    if kind in HAND_OBJECTS and s.last == timestamp and not s.ambiguous]
         if not objects or timestamp - self.last_pose_time < .15:
             return
@@ -216,8 +255,8 @@ class Monitor:
         # Одна оценка поз на исходном кадре для всех бутылок и еды.
         with self.pose_model.lock:
             people = self.pose_model.people(frame)
-        for state in objects:
-            heads = holder_heads(state.box, people)
+        for kind, state in objects:
+            heads = holder_heads(state.box, people, kind)
             if len(heads) > 1:
                 state.ambiguous = True
             elif heads and heads[0] is not None:
@@ -300,6 +339,9 @@ class Monitor:
 
 
 class FaceMatcher:
+    MIN_SIMILARITY = .55
+    MIN_MARGIN = .10
+
     def __init__(self, models, enrollment=None):
         models = Path(models)
         self.detector = cv2.FaceDetectorYN.create(str(models / "yunet.onnx"), "", (320, 320), score_threshold=.85)
@@ -339,41 +381,59 @@ class FaceMatcher:
         return aligned, self.recognizer.feature(aligned).copy(), quality
 
     def choose(self, frames):
-        best = max((item for frame in frames if (item := self.candidate(frame)) is not None),
-                   key=lambda row: row[1], default=None)
-        if best is None:
-            return "Неизвестный", None
-        crop, _ = best
-        embedding = self.recognizer.feature(crop).copy()
-        return self.identify(embedding), crop
+        """Для контрольной фотографии достаточно одного сравнения."""
+        return self._consensus(enumerate(frames))
 
     def identify(self, embedding):
         ranking = sorted(((max(self.recognizer.match(embedding, known, cv2.FaceRecognizerSF_FR_COSINE)
                                for known in embeddings), identity) for identity, embeddings in self.enrolled.items()),
                          reverse=True)
-        known = ranking and ranking[0][0] >= .45 and (len(ranking) == 1 or ranking[0][0] - ranking[1][0] >= .08)
+        known = (ranking and ranking[0][0] >= self.MIN_SIMILARITY
+                 and (len(ranking) == 1 or ranking[0][0] - ranking[1][0] >= self.MIN_MARGIN))
         return ranking[0][1] if known else "Неизвестный"
 
     def choose_holder(self, samples, times):
         """Одно имя на нескольких кадрах контакта, без конкурирующих совпадений."""
-        unknown = "Неизвестный", None
         if len(times) < 2:
-            return unknown
-        matches = {}
+            return "Неизвестный", None
+        return self._consensus(samples, times)
+
+    def _consensus(self, samples, times=None):
+        # Учитываем и несовпадения. Одиночный удачный кадр не должен давать
+        # имя всему эпизоду, а конкурирующие имена делают его неоднозначным.
+        attempted = seen = hits = 0
+        name = None
+        first = last = None
+        best = matched = None
         for index, frame in samples:
+            attempted += 1
             item = self.extract(frame)
             if item is None:
                 continue
             crop, embedding, quality = item
-            name = self.identify(embedding)
-            if name != "Неизвестный":
-                matches.setdefault(name, []).append((times[index], quality, crop))
-        if len(matches) != 1:
-            return unknown
-        name, hits = next(iter(matches.items()))
-        if hits[-1][0] - hits[0][0] + 1e-9 < .3:
-            return unknown
-        return name, max(hits, key=lambda hit: hit[1])[2]
+            seen += 1
+            if best is None or quality > best[0]:
+                best = quality, crop
+            identity = self.identify(embedding)
+            if identity == "Неизвестный":
+                continue
+            if name is not None and name != identity:
+                return "Неизвестный", None
+            name = identity
+            hits += 1
+            if matched is None or quality > matched[0]:
+                matched = quality, crop
+            if times is not None:
+                last = times[index]
+                if first is None:
+                    first = last
+        # Имя требует не менее двух третей всех различимых лиц.
+        minimum = 2 if times is not None or attempted > 1 else 1
+        if hits < minimum or hits * 3 < seen * 2:
+            return "Неизвестный", best[1] if times is None and best is not None else None
+        if times is not None and last - first + 1e-9 < .3:
+            return "Неизвестный", None
+        return name, matched[1]
 
 
 def report(rows, output, source=None):

@@ -8,7 +8,7 @@ EYE_THRESHOLD = 0.80
 MAX_GAP = 0.45
 RATE = 10
 CAMERA_BOTTLE_MIN = .60
-CAMERA_PHONE_MIN = .75
+CAMERA_PHONE_MIN = .60
 # Событие доступно при подключённом детекторе глаз.
 KINDS["closed_eyes"] = "Глаза закрыты"
 MIN_SECONDS["closed_eyes"] = 3.0
@@ -54,6 +54,7 @@ class LiveModel:
         self.phone_threshold = CAMERA_PHONE_MIN
         self.camera = False
         self.bottles = []
+        self.close_bottles = set()
         self.timestamp = 0.
 
     def filter_phones(self, phones, objects):
@@ -62,7 +63,7 @@ class LiveModel:
         now = self.timestamp
         self.bottles = [(t, box) for t, box in self.bottles if now - t <= 1.]
         for kind, score, box in objects:
-            if kind == "bottle" and (score >= CAMERA_BOTTLE_MIN or
+            if kind == "bottle" and (score >= CAMERA_BOTTLE_MIN or box in self.close_bottles or
                                      any(overlap(box, old) >= .3 for _, old in self.bottles)):
                 self.bottles.append((now, box))
         return [(score, box) for score, box in phones
@@ -73,8 +74,12 @@ class LiveModel:
         # В этом режиме одного наклона головы недостаточно для регистрации эпизода.
         options = {}
         if self.camera and isinstance(self.objects, ClassroomModel):
-            options["phone_filter"] = self.filter_phones
-        rows = [r for r in self.objects.detect(frame, confidence, **options) if r[0] != "sleeping"]
+            self.close_bottles.clear()
+            options.update(phone_filter=self.filter_phones, close_bottles=self.close_bottles)
+        rows = self.objects.detect(frame, confidence, **options)
+        if self.eyes is None:
+            return rows
+        rows = [r for r in rows if r[0] != "sleeping"]
         self.measurement = self.eyes.read(frame)
         if self.measurement is not None:
             left, right, box = self.measurement
@@ -93,7 +98,7 @@ class LiveMonitor(Monitor):
         for row in detections:
             if row[0] != "bottle":
                 continue
-            if row[1] >= CAMERA_BOTTLE_MIN:
+            if row[1] >= CAMERA_BOTTLE_MIN or row[2] in self.model.close_bottles:
                 candidates.append(row)
             elif self.strong_bottle is not None:
                 time_seen, box = self.strong_bottle
@@ -102,7 +107,7 @@ class LiveMonitor(Monitor):
         detections[:] = [row for row in detections if row[0] != "bottle"]
         if candidates:
             best = max(candidates, key=lambda row: row[1])
-            if best[1] >= CAMERA_BOTTLE_MIN:
+            if best[1] >= CAMERA_BOTTLE_MIN or best[2] in self.model.close_bottles:
                 self.strong_bottle = (timestamp, best[2])
             detections.append(best)
 
