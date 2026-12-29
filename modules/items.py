@@ -76,7 +76,7 @@ class Pose:
                 yield kind, score, box
 
     def hand_items(self, base, items, frame, threshold):
-        """Рука у лица. Проверяем до двух ракурсов, не регистрируем жест сам по себе."""
+        """Ищем предмет рядом с кистью. Сам жест не считается событием."""
         nx, ny, prob = self.nose
         if not self.wrists or prob < .45 or self.scale < 12:
             return
@@ -84,14 +84,27 @@ class Pose:
         height = self.box[3]
         if math.hypot(nx-wx, ny-wy) > .43*height:
             return
-        center = ((nx+wx)/2, (ny+wy)/2)
-        # При питье горлышко у лица, дно у кисти. Поворот приближает
-        # наклонённый предмет к вертикальной ориентации обучающих примеров.
-        side = 65 if wx < nx else -65
-        views = [(base, .78, 0), (items, .48, side if abs(wx-nx) > .12*height else 0)]
-        for net, fraction, angle in views:
-            size = max(80, int(height*fraction))
-            tr = cv2.getRotationMatrix2D(center, angle, 1)
+        midpoint = ((nx+wx)/2, (ny+wy)/2)
+        # У поднятой бутылки за кистью остаётся часть корпуса и дно.
+        grip = (wx + (nx-wx)/4, wy + (ny-wy)/4)
+        side = 1 if wx < nx else -1
+        lateral = abs(wx-nx) > .12*height
+        views = [(base, .78, 0, False), (items, .48, side*65 if lateral else 0, False)]
+        # При поднятом дне горлышко ниже кисти. На более широком фрагменте
+        # бутылка помещается целиком, а поворот ставит её горлышком вверх.
+        if lateral and wy <= ny + .10*height:
+            views.extend((base, 1.20, side*angle, True) for angle in (120, 135))
+        found_bottle = False
+        for net, fraction, angle, raised in views:
+            if raised and found_bottle:
+                break
+            center = grip if raised else midpoint
+            span = max(80, int(height*fraction))
+            # Для маленьких прозрачных бутылок сразу выводим квадрат на вход
+            # базовой сети. Так поворот и изменение размера требуют одной интерполяции.
+            size = min(BASE_SIZE) if raised else span
+            scale = size / span
+            tr = cv2.getRotationMatrix2D(center, angle, scale)
             tr[:, 2] += np.array([size/2, size/2]) - center
             patch = cv2.warpAffine(frame, tr, (size, size), borderValue=(114,114,114))
             reverse = cv2.invertAffineTransform(tr)
@@ -99,6 +112,16 @@ class Pose:
                                                   size=ITEM_SIZE if net is items else BASE_SIZE):
                 if label not in ("food", "bottle"):
                     continue
+                if raised:
+                    if label != "bottle" or h < 1.25*w:
+                        continue
+                    # Проверяем контакт до обратного поворота, пока рамка
+                    # не расширена до прямоугольника по осям исходного кадра.
+                    face = tr @ (nx, ny, 1)
+                    u, v = tr @ (wx, wy, 1)
+                    if (math.dist(face, (x+w/2, y)) > .15*height*scale or
+                            math.hypot(max(x-u, 0, u-x-w), max(y-v, 0, v-y-h)) > .12*height*scale):
+                        continue
                 corners = np.array([[[x,y], [x+w,y], [x,y+h], [x+w,y+h]]], np.float32)
                 pts = cv2.transform(corners, reverse)[0]
                 left, top = np.maximum(pts.min(axis=0), 0).astype(int)
@@ -107,6 +130,7 @@ class Pose:
                     continue
                 dist = math.hypot(max(left-wx, 0, wx-r), max(top-wy, 0, wy-b))
                 if dist <= .12*height:
+                    found_bottle |= label == "bottle"
                     yield label, score, tuple(map(int, (left, top, r-left, b-top)))
 
 
