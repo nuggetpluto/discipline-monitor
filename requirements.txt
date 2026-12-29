@@ -15,3 +15,4 @@ pyyaml==6.0.4
 scipy==1.18.1
 requests==2.34.2
 ultralytics-thop==2.2.5
+onnxruntime==1.32.0

@@ -17,7 +17,7 @@ from modules.camera import LiveProcessor
 from modules.enrollment import add_sample, build_matcher
 from modules.observations import CAMERA_PHONE_MIN, EyeDetector
 from modules.review import playback, read_log, safe_file
-from modules.pipeline import ClassroomModel, KINDS, report, run
+from modules.pipeline import default_detector, ClassroomModel, KINDS, report, run
 
 CLOUD = globals().get("PUBLIC_APP", False)
 if CLOUD:
@@ -53,12 +53,12 @@ WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 @st.cache_resource(show_spinner=False)
 def get_model(models, public=CLOUD):
-    if public:
-        from cloud.demo_detector import DemoDetector
-        return DemoDetector()
-    import torch
-    torch.set_num_threads(min(3, torch.get_num_threads()))
-    return ClassroomModel(models / "violations_detector.pt", models / "yolo26n-pose.pt")
+    if not public and models != (ROOT / "models").resolve():
+        # Сохраняем явный выбор локальных весов через DISCIPLINE_MODELS.
+        import torch
+        torch.set_num_threads(min(3, torch.get_num_threads()))
+        return ClassroomModel(models / "violations_detector.pt", models / "yolo26n-pose.pt")
+    return default_detector(models, cloud=public)
 
 
 @st.cache_resource(show_spinner="Подготовка моделей…")
@@ -177,9 +177,11 @@ def journal(rows, output=None):
         st.metric("События", 0)
         st.caption("Обнаружений нужной длительности пока нет." if output is None else "Событий не обнаружено.")
         return
-    total, known = st.columns(2)
+    total, known, unknown = st.columns(3)
     total.metric("События", len(rows))
-    known.metric("С именем", sum(r["identity"] != "Неизвестный" for r in rows))
+    named_count = sum(r["identity"] != "Неизвестный" for r in rows)
+    known.metric("С именем", named_count)
+    unknown.metric("Без имени", len(rows) - named_count)
     data = pd.DataFrame([{"№": r["id"], "Событие": KINDS[r["kind"]],
                           "Время, с": f'{r["start"]:.1f}–{r["end"]:.1f}',
                           "Длина, с": round(r["end"] - r["start"], 2),
@@ -190,7 +192,7 @@ def journal(rows, output=None):
         # Кнопка в строке и список над плеером управляют одним и тем же выбором.
         key = f"pick_{output.name}"
         active = st.session_state.get(key, rows[0]["id"])
-        widths = [1.2, 1.55, 1.5, .95, 1.35]
+        widths = [1.05, 1.55, 1.5, .9, 1.65]
         for col, title in zip(st.columns(widths, gap="small"),
                               ("Клип", "Событие", "Время, с", "Длит., с", "Участник")):
             col.caption(title)
@@ -242,6 +244,8 @@ def clip_player(rows, output):
     st.caption(f"Максимальная оценка детектора за эпизод — {score}.")
     st.download_button("Скачать фрагмент", file.read_bytes(), original.name, "video/mp4",
                        on_click="ignore", width="stretch")
+    if row["identity"] == "Неизвестный":
+        st.caption("Неизвестный (Unknown) · нет подтверждённого совпадения с базой этого запуска.")
     if row["face"]:
         pic, text = st.columns([1, 5])
         pic.image(str(safe_file(output, row["face"])), width=86)
@@ -252,10 +256,12 @@ def clip_player(rows, output):
             text.caption("Лицо из эпизода. Сопоставление выполняется после завершения события.")
     elif row["kind"] in {"bottle", "food"}:
         st.caption("Предмет обнаружен. Для имени нужны образец лица и несколько кадров, где видны лицо и кисть рядом с предметом.")
+    if row["kind"] == "food":
+        st.caption("Отметка означает, что еда видна в кадре не менее 1,5 с. По ней нельзя установить, ел ли участник. Закрытые упаковки могут остаться незамеченными.")
     if row["kind"] == "closed_eyes":
         st.caption("Оба глаза закрыты не менее 3 с. Чтобы оценить ситуацию, нужен просмотр записи.")
     elif row["kind"] == "phone_usage":
-        st.caption("Рядом с кистью не менее 2 с обнаруживался предмет, похожий на телефон. Проверьте его по видео.")
+        st.caption("Телефон обнаружен у кисти или у уха одного человека не менее 2 с. Проверьте эпизод по видео.")
 
 
 st.set_page_config(page_title="Мониторинг занятий", layout="wide", page_icon="🎓")
@@ -344,6 +350,7 @@ face_models = MODELS
 with face_tab:
     st.subheader("Сопоставление лиц")
     st.write("Для бутылки и еды покажите лицо и руку с предметом одновременно. Имя появится, если на нескольких кадрах совпадёт лицо и рядом с предметом будет кисть только одного человека.")
+    st.caption("Если лица нет в базе или на разных кадрах нет уверенного совпадения, в журнале будет «Неизвестный» (Unknown). Журнал обновляется после закрытия эпизода.")
     if CLOUD:
         st.caption("Фото и видео обрабатываются на сервере Streamlit. Используйте материалы с согласия участников. Снимки из событий могут войти в отчёт.")
     recognize = FACE_READY and st.checkbox("Сопоставлять лица с локальной базой", disabled=locked)
@@ -353,7 +360,7 @@ with face_tab:
         if live:
             register = st.checkbox("Использовать мой образец на время показа", disabled=locked)
             if register:
-                st.info("После START нажмите «Запомнить лицо». Образец «Участник-1» действует до STOP.")
+                st.info("«Запомнить лицо» добавляет человека в базу под именем «Участник-1» до STOP. Для проверки Unknown оставьте эту опцию выключенной.")
         use_samples = st.checkbox("Использовать базу сеанса", value=bool(samples),
                                   key="use_samples", disabled=locked)
         st.caption("Добавьте по одному фото на участника для камеры, файла или ссылки. База доступна только в этом сеансе браузера.")
@@ -419,8 +426,10 @@ with st.sidebar:
         eye_threshold, phone_threshold = .8, CAMERA_PHONE_MIN
         if eye_mode:
             eye_threshold = st.slider("Порог закрытия глаз", .20, .95, .40, .05, disabled=locked)
+        if live:
             phone_threshold = st.slider("Порог для телефона", .1, 1., CAMERA_PHONE_MIN, .05, disabled=locked)
-            st.caption("Оба глаза закрыты от 3 с. Для телефона действует больший из двух порогов. Порог для бутылки от 0,60.")
+            st.caption("Телефон у кисти или уха — от 2 с. Действует больший из двух порогов. Бутылка и еда — от 1,5 с. Для бутылки порог 0,60, при дополнительной проверке ракурса — от 0,45.")
+        st.caption("Еда — видимый продукт в кадре. Имя появится только после проверки кисти и лица. Закрытые упаковки распознаются не всегда.")
     settings = confidence, buffer, stride, classes
     if st.button("Очистить журнал", disabled=locked):
         if st.session_state.job is not None:
