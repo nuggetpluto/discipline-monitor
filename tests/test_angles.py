@@ -2,7 +2,7 @@
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -51,6 +51,37 @@ class GeometryTests(unittest.TestCase):
             live.close_bottles.clear()
             monitor.filter_bottles(rows, .8)
             self.assertFalse(rows)
+
+    def test_raised_bottle_on_either_side(self):
+        frame = np.zeros((200, 200, 3), np.uint8)
+        for side in (-1, 1):
+            with self.subTest(side=side):
+                self.pose.wrists = [(90 + 50*side, 40)]
+                # Только последний поворот даёт бутылку с горлышком у лица.
+                hit = ("bottle", .74, (130 + 12*side, 110, 28, 79))
+                with patch("modules.items.predict", side_effect=[[], [], [], [hit]]):
+                    row, = self.pose.hand_items(object(), object(), frame, .35)
+                kind, score, (x, y, w, h) = row
+                self.assertEqual((kind, score), ("bottle", .74))
+                self.assertLess(abs(x+w/2 - (90 + side*35)), 10)
+                self.assertLess(abs(y+h/2 - 37), 10)
+                self.assertTrue(w > 0 and h > 0 and x >= 0 and y >= 0)
+
+    def test_raised_hand_requires_bottle_near_both_hand_and_face(self):
+        frame = np.zeros((200, 200, 3), np.uint8)
+        self.pose.wrists = [(40, 40)]
+        for hits in ([], [("food", .9, (118, 110, 28, 79))],
+                     [("bottle", .9, (130, 39, 28, 150))],  # Горлышко далеко.
+                     [("bottle", .9, (114, 94, 10, 21))]):  # Кисть далеко.
+            with self.subTest(hits=hits), patch("modules.items.predict",
+                                                side_effect=[[], [], hits, hits]):
+                self.assertFalse(list(self.pose.hand_items(object(), object(), frame, .35)))
+
+    def test_hand_below_face_skips_raised_views(self):
+        self.pose.wrists = [(40, 105)]
+        with patch("modules.items.predict", return_value=[]) as detect:
+            list(self.pose.hand_items(object(), object(), np.zeros((200, 200, 3), np.uint8), .35))
+            self.assertEqual(detect.call_count, 2)
 
     def test_camera_without_eye_model_still_checks_phone(self):
         objects = Mock(spec=ClassroomModel)
